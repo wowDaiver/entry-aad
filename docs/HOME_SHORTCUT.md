@@ -1,7 +1,7 @@
 # Accès direct à Android Auto depuis l'accueil
 
-Étude du 10 novembre 2026, branche `feat/idrive-home-shortcut`.
-**Analyse statique uniquement : aucun bouton ajouté, aucun essai en voiture.**
+Étude du 10 novembre et prototype du 11 novembre 2026, branche `feat/idrive-home-shortcut`.
+**Prototype désactivé par défaut, testé sur PC et compilé pour ARM. Aucun chargement ni essai sur le HU.**
 
 ## Comportement recherché
 
@@ -38,7 +38,9 @@ Sinon, il ouvre le menu de l'application et démarre le service s'il est arrêt�
 Le futur accès d'accueil doit partager cette logique de session et de focus,
 avec un clic direct indépendant du réglage historique `entry-direct`. Il ne doit
 pas posséder un second lanceur, un autre canal de contrôle ou sa propre couche vidéo.
-Ce partage reste à implémenter.
+Le prototype utilise `openProjection` et la décision testable `projectionEntryAction` pour la ligne Ouvrir,
+l'entrée directe et le raccourci. Une connexion en cours ouvre son menu sans redémarrer le service ;
+un appel, une marche arrière ou un arrêt en cours bloque la demande.
 
 ## Résultats sur la copie du logiciel 002_146_002
 
@@ -103,32 +105,96 @@ une deuxième ligne, ni le lifetime d'un objet dans le processus HMI réel.
 Il faut distinguer `CHmiCarPlayMainMenuEntry` de `CHmiCarPlayMenuEntry`, utilisé
 aussi dans d'autres menus.
 
-## Chemin retenu pour le prototype
+## Prototype préparé hors voiture
 
-Étudier l'entrée native de l'accueil et ses modèles avant de modifier le XML ou
-de détourner une action. L'adaptateur éventuel doit rester dans le plugin HMI et
-appeler la logique de projection existante sur son thread autorisé.
+Le premier prototype réaffecte temporairement **l'entrée native CarPlay de l'accueil** à Android Auto.
+Le libellé devient « Android Auto » ou « Android Auto : connexion... ». L'emplacement exact de cette entrée
+dans le layout réel reste à observer : l'analyse ne prouve pas encore qu'elle correspond à la ligne sous
+Media de la référence. L'ajout d'une seconde ligne indépendante et un aperçu AA ne sont pas implémentés.
 
-1. Relever en lecture seule les objets natifs correspondant aux focus `0x1c8a`
-   et `0x2535`, leur type dynamique, leur fournisseur, leur disponibilité et les
-   modèles normal/aperçu. Comparer les états déconnecté, CarPlay disponible et AA
-   connecté en arrière-plan. Aucun changement de codage nécessaire à ce relevé.
-2. Confirmer quel composant dessine et reçoit le clic de la ligne au bas de Media.
-   Vérifier si le fournisseur accepte une entrée supplémentaire à cet endroit.
-   Une nouvelle entrée est préférable à une prise de contrôle de CarPlay.
-3. Établir les interfaces exactes de notification, l'ownership, le thread et la
-   destruction. Un nom de symbole ou un numéro de slot déduit ne suffit pas.
-4. Ajouter un prototype désactivé par défaut, avec identification du logiciel,
-   vérification de la structure attendue et refus sur une structure inconnue.
-   Tout état modifié doit avoir une restauration définie, y compris à l'arrêt.
-5. Vérifier les scénarios du tableau, MENU → retour AA, reconnexion, caméra,
-   appel, tactile, molette, CarPlay et désactivation du prototype.
+| Fichier dans `/var/local/data/AA` | Effet au prochain poll HMI (normalement chaque seconde) |
+|---|---|
+| Aucun des deux fichiers | Aucun accès aux objets natifs du raccourci |
+| `home-shortcut-probe` seul | Diagnostic du type, du focus, des slots, du libellé et de la disponibilité ; aucun changement de menu |
+| `home-shortcut` | Réaffectation expérimentale de l'entrée CarPlay de l'accueil si les vérifications passent |
 
-Le 10 novembre, la tentative de connexion TCP à SSH du HU a expiré ; aucune
-session authentifiée ni modification du HU n'a été effectuée pour cette étude.
-Le relevé de l'étape 1 reste nécessaire avant une intégration native. Les
-observations statiques seules ne justifient pas un patch de vtable, d'adresse
-fixe, de fichier BMW ou de codage.
+Le mode actif a priorité si les deux fichiers existent. Les messages `[HomeShortcut]` utilisent le journal
+existant de l'application ; activer aussi `maintenance` pour les conserver. Ni l'installateur ni l'application
+ne créent ces fichiers d'activation.
+
+Retirer `home-shortcut` rend à l'entrée son action et son dernier libellé natifs au prochain poll.
+La même restauration se fait à la finalisation/destruction de l'application. Les autres menus CarPlay
+ne sont pas réaffectés. La fonction Arrêter AA reste dans Media → Android Auto ; arrêter le service AA
+ne désactive pas le raccourci, qui peut ensuite le redémarrer.
+
+### Implémentation et refus
+
+- `home_shortcut_native.cpp` vérifie le Build ID du **programme principal chargé**, puis les adresses de
+  19 symboles nommés avec son load bias. Il ne convertit pas aveuglément une adresse ELF en fonction.
+- Une référence intrusive native retient l'entrée. Le type exact est vérifié par l'adresse de sa vtable,
+  le focus doit être `0x2535`, la disponibilité 2, le libellé une chaîne ou un ResourceHandle.
+  Une entrée cachée ou différente reste inchangée ; le prototype ne force pas sa visibilité.
+- `home_shortcut.cpp` copie les 66 mots de la table, en conserve les headers et le groupe secondaire,
+  puis remplace seulement `execute` et les trois setters de libellé dans **sa copie privée**. La table
+  BMW partagée reste intacte. Le vptr de cette seule instance est temporairement remplacé en mémoire.
+- Les changements de libellé natifs sont conservés, y compris les ResourceHandle. Une écriture directe
+  qui contourne les setters est détectée par comparaison avec le libellé affiché par le prototype.
+- Un clic met seulement un booléen en attente et poste un Runnable sans délai dans la file de l'application.
+  L'application consomme cette demande sans attendre son poll de statut (qui reste un secours),
+  relit l'état du service et les gardes d'appel/marche arrière/arrêt, puis utilise le chemin AA existant.
+  Plusieurs clics entre deux polls sont coalescés ; aucun nouvel appel réseau automobile n'est ajouté.
+- Un clic reçu sur un autre thread est ignoré. Un setter natif appelé sur un autre thread, ou un changement
+  de vtable, de disponibilité ou de libellé inattendu, empêche l'ouverture AA. Le poll restaure l'entrée et
+  bloque la réactivation jusqu'au retrait du fichier `home-shortcut`.
+- Le plugin est conservé en mémoire jusqu'à la fin du processus HMI avec `RTLD_NODELETE` lorsque le mode
+  actif est demandé. Ainsi un callback déjà lu avant la restauration peut terminer sans accéder à une
+  application ou une entrée libérée. Cela ne conserve pas le service AA en fonctionnement.
+
+Les contrats de thread, les notifications des modèles, la forme visible de la tuile et la coexistence
+réelle avec CarPlay restent à vérifier sur le HU. Le prototype n'a pas été chargé dans HmiMain3D.
+Seul `execute` de l'entrée de menu est réaffecté : le chemin distinct
+`CHmiCarPlayPadController::padClicked` reste natif. Il faut donc identifier séparément le clic sur la ligne
+et le clic sur le corps de la tuile ; le second pourrait encore ouvrir CarPlay. Ni le tactile ni la molette
+sur le layout réel ne sont déclarés validés par les tests du faux menu.
+
+### Vérifications hors voiture
+
+Le test `tests/test_home_shortcut.cpp` utilise un faux fournisseur natif et exécute le véritable code de
+réaffectation/restauration : refus des objets inattendus, quatre slots, références, ResourceHandle/chaînes,
+clics en attente, changements natifs directs, autre propriétaire, autre thread et notifications réentrantes.
+Il vérifie aussi les décisions de lancement/attente/affichage et les gardes appel/marche arrière/arrêt.
+
+```sh
+c++ -std=c++11 -Wall -Wextra -Werror -g -O1 -fsanitize=address,undefined -pthread \
+    tests/test_home_shortcut.cpp hmiapp/home_shortcut.cpp -o /tmp/test-home-shortcut
+/tmp/test-home-shortcut
+python3 tests/test_home_shortcut_abi.py /path/to/HmiMain3D --readelf /path/to/llvm-readelf
+```
+
+Le test ABI compare le profil, le Build ID, les adresses, les quatre slots et les headers à une copie
+locale du firmware ; il n'exécute aucun code BMW. Le test de `HoldMachine` est également rejoué avec les
+sanitizers. La compilation ARM utilise les headers/libstdc++ GCC 4.7 et les copies de bibliothèques 146
+préparées uniquement pour le linker ; les bibliothèques BMW originales restent inchangées.
+La compilation/link ne prouve pas le chargement du plugin ou l'exécution de ses callbacks sur le HU.
+
+Sur ce Mac, `make check` s'arrête à l'outil `shellcheck` absent ; les dépendances hôte D-Bus sont également
+absentes. Les contrôles de formatage, ruff, les tests ciblés et le test ABI sont exécutés séparément.
+
+### Première vérification future sur le HU
+
+1. Comparer le plugin actuellement installé à cette branche avant de préparer sa mise à jour et sa sauvegarde.
+   Le binaire de travail n'est pas un paquet de déploiement validé.
+2. Commencer avec `maintenance` et `home-shortcut-probe` seuls. Ouvrir l'accueil, relever la ligne
+   `[HomeShortcut]` et confirmer quel composant correspond au focus natif. Un refus ne doit pas être contourné.
+3. Si le probe correspond à l'interface attendue, tester le mode `home-shortcut` : libellé, molette, tactile,
+   téléphone connecté, connexion en cours et service arrêté. L'ouverture d'une session existante doit passer
+   par `showAndHold`, et son lancement par le superviseur existant.
+4. Vérifier MENU → retour AA, arrêt/redémarrage AA, reconnexion, caméra et appel.
+5. Retirer `home-shortcut`, vérifier le retour du libellé et de l'action CarPlay, puis la réactivation.
+   Terminer par la désactivation des deux fichiers et la récupération des journaux.
+
+Aucun accès au véhicule n'est effectué pour préparer ce prototype. Son installation et son activation
+ne font pas partie de cette étape hors ligne.
 
 ## Reproduire l'inspection hors voiture
 
@@ -146,5 +212,5 @@ llvm-objdump -d --triple=thumbv7-linux-gnueabihf --demangle \
 
 Vérifier d'abord le Build ID et le SHA-256 ci-dessus. Les plages ne sont pas un
 profil d'exécution et ne doivent pas être appliquées à une autre version.
-Les preuves détaillées restent hors du dépôt ; cette branche ne contient que
-l'analyse et le plan d'intégration, pas une fonctionnalité installable.
+Les preuves détaillées et les binaires de travail restent hors de git. La branche contient le prototype,
+ses tests et cette procédure ; aucune validation matérielle ou publication de version n'est revendiquée.

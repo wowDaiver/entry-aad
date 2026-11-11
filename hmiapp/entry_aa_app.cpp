@@ -36,7 +36,9 @@
 #include "bmw_framework.hpp"
 #include "car_signals.hpp"
 #include "hold_machine.hpp"
+#include "home_shortcut.hpp"
 #include "mono_clock.hpp"
+#include "projection_entry.hpp"
 #include "rhmi_ids.hpp"
 #include "service_link.hpp"
 #include "service_state.hpp"
@@ -153,8 +155,7 @@ bool guardedByOverlay(const char* what) {
 
 // Android Auto connected and nothing against showing it (stop in progress, call, reverse gear).
 bool readyToShow(const ServiceState& d) {
-    return d.pid > 0 && !strcmp(d.state, "connected") && !stopInProgress() && !callActive() &&
-           lastGear() != kReverseGear;
+    return projectionEntryAction(d, stopInProgress(), callActive(), lastGear() == kReverseGear) == kEntryShow;
 }
 
 void startServiceOrShow() {
@@ -169,20 +170,37 @@ void startServiceOrShow() {
     }
 }
 
+void openProjection(const char* source) {
+    const ProjectionEntryAction action =
+        projectionEntryAction(readServiceState(), stopInProgress(), callActive(), lastGear() == kReverseGear);
+    if (action == kEntryBlocked || !g_runApp) {
+        alog("%s ignored: stop, call, reverse or app not initialized", source);
+    } else if (action == kEntryShow) {
+        g_hold.showAndHold(source, monoSeconds());
+    } else {
+        g_runApp->triggerEvent(kEvOpenMenu);
+        if (action == kEntryLaunch) {
+            forgetBootGuard();
+            launchService();
+        }
+    }
+}
+
+AppRunnable g_homeRunnable;
+void homeWakeRun(void*) {
+    if (g_runApp && pollHomeShortcut(!strcmp(readServiceState().state, "connecting"))) {
+        openProjection("home shortcut");
+    }
+}
+void scheduleHomeWake() {
+    if (g_runApp) {
+        postRunnable(g_runApp, g_homeRunnable, 0);
+    }
+}
+
 bool onStartRow(void*, const bmw::Parcel&) {
     alog("menu: Start (raAction %u)", kActStart);
-    if (stopInProgress()) {
-        alog("start ignored: a stop is in progress");
-        return true;
-    }
-    forgetBootGuard();
-    // Connected: the row reads "Open Android Auto". Same path as the direct entry button (entry-direct), validated on
-    // the car.
-    if (readyToShow(readServiceState())) {
-        g_hold.showAndHold("Open row", monoSeconds());
-        return true;
-    }
-    startServiceOrShow();
+    openProjection("Open row");
     return true;
 }
 
@@ -203,7 +221,7 @@ bool onEntry(void* self, const bmw::Parcel&) {
     ServiceState d = readServiceState();
     alog("entry: Android Auto selected (service %s, pid %d)", d.state, d.pid);
     if (access(contract::kEntryDirect, F_OK) == 0 && readyToShow(d)) {
-        g_hold.showAndHold("entry button", monoSeconds());
+        openProjection("entry button");
         return true;
     }
     app->triggerEvent(kEvOpenMenu);
@@ -254,6 +272,9 @@ void statusRun(void*) {
         g_shownText = want;
     }
     setConnectingAnimation(app, connecting);
+    if (pollHomeShortcut(connecting)) {
+        openProjection("home shortcut");
+    }
     // Menu: "Stop Android Auto" only while it runs; the call state is (re)sent when the phone connects.
     static int s_stopShown = -1;
     const int stopWanted = d.pid != 0 ? 1 : 0;
@@ -300,6 +321,8 @@ bool appOnInit(bmw::PluginApp* self) {
     alog("onInit: handlers registered, base onInit -> %d, start automatically %s", static_cast<int>(ok),
          autostartOn() ? "on" : "off");
     g_runApp = self;
+    makeRunnable(g_homeRunnable, &homeWakeRun);
+    setHomeShortcutWake(&scheduleHomeWake);
     makeRunnable(g_subRunnable, &subscribeRun);
     postRunnable(self, g_subRunnable, 1500);
     makeRunnable(g_statusRunnable, &statusRun);
@@ -314,6 +337,7 @@ void appOnError(bmw::PluginApp*, unsigned code, const bmw::BasicString<char>& te
 
 void appOnFinalize(bmw::PluginApp* self) {
     alog("onFinalize");
+    closeHomeShortcut();
     g_runApp = nullptr;
     self->onFinalize();
 }
@@ -342,6 +366,7 @@ void destroyApp(void* app) {
     if (!app) {
         return;
     }
+    closeHomeShortcut();
     deletePluginApp(app);
     if (app == g_app) {
         g_app = nullptr;

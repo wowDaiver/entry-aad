@@ -10,6 +10,12 @@ QEMU avec les bibliothèques de la voiture).
 
 ### Ajouté
 
+- Prototype de raccourci d'accueil, désactivé par défaut et limité au HMI `002_146_002` identifié par Build ID.
+  `home-shortcut-probe` inspecte l'entrée sans changer le menu ; `home-shortcut` réaffecte temporairement l'entrée
+  CarPlay de l'accueil à Android Auto, avec restauration de son action et de son dernier libellé natifs.
+  L'ouverture partage le chemin AA du menu et ses gardes d'appel, marche arrière et arrêt. Testé sur PC avec
+  ASan/UBSan, profil ABI vérifié statiquement et plugin compilé ARM ; aucun chargement ni essai sur le HU.
+  L'emplacement exact dans le layout reste à vérifier. [Procédure et limites](docs/HOME_SHORTCUT.md).
 - Transport Android Auto USB/AOA facultatif, avec le même protocole TLS, décodeur, commandes, GPS et micro que le
   transport TCP. Le son reste sur le Bluetooth BMW. Sans fichier `usb-phone`, le démarrage reste sans fil.
 - Sélection au démarrage par `/var/local/data/AA/usb-phone` : `auto PORT VID PID` choisit USB si le téléphone est

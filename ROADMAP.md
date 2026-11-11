@@ -46,7 +46,7 @@ Un point n'est coché qu'avec une preuve en voiture : un test sur PC ne suffit p
 | Écran affiché par l'iDrive lu directement (alertes, PDC, appels) | à étudier |
 | Boussole envoyée au téléphone (carte orientée à l'arrêt) | idée |
 | Touche favori du tableau de bord qui ouvre Android Auto | idée |
-| Accès direct Android Auto au bas de Media sur l'accueil | [étude statique 146 ; intégration native à vérifier](docs/HOME_SHORTCUT.md) |
+| Accès direct Android Auto au bas de Media sur l'accueil | [prototype 146 optionnel ; essais HU et emplacement à vérifier](docs/HOME_SHORTCUT.md) |
 | Pochette de l'album sur l'iDrive | idée |
 | Autres tailles d'écran | il manque le rapport d'une voiture concernée |
 | Autre structure de la bibliothèque Bluetooth | refusée pour l'instant, il manque le rapport et la bibliothèque |
