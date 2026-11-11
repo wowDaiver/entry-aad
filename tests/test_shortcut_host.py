@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -110,6 +111,50 @@ class HostTests(unittest.TestCase):
         path = self.root / "SHA256SUMS"
         path.write_text(hashlib.sha256(value).hexdigest() + "  payload\n")
         HOST.verify(self.root, path)
+
+    def test_folder_upload_and_corrupted_transfer(self):
+        real_run = subprocess.run
+
+        def attempt(corrupt):
+            with tempfile.TemporaryDirectory(dir=self.root) as name:
+                folder = Path(name)
+                (folder / "kit/payload").mkdir(parents=True)
+                (folder / "kit/payload/test file").write_text("verified payload")
+                uploaded = folder / "uploaded"
+                conn = HOST.Connection.__new__(HOST.Connection)
+                conn.options = []
+                conn.dest = "root@169.254.1.0"
+                commands = []
+
+                def run(command, check=True):
+                    commands.append(command)
+                    command = command.replace("/tmp/home-shortcut-v3-0000000000", str(uploaded))
+                    return real_run(["/bin/sh", "-c", command], check=check, capture_output=True, text=True)
+
+                def scp(args, **kwargs):
+                    self.assertEqual(args[:3], ["scp", "-O", "-r"])
+                    self.assertEqual(args[-2], str(folder / "kit"))
+                    shutil.copytree(folder / "kit", uploaded / "kit")
+                    if corrupt:
+                        (uploaded / "kit/payload/test file").write_text("damaged in transit")
+                    return subprocess.CompletedProcess(args, 0)
+
+                conn.run = run
+                with (
+                    patch.object(HOST, "HERE", folder),
+                    patch.object(HOST.os, "urandom", return_value=b"\x00" * 5),
+                    patch.object(HOST.subprocess, "run", side_effect=scp),
+                ):
+                    if corrupt:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            conn.stage()
+                    else:
+                        self.assertEqual(conn.stage(), "/tmp/home-shortcut-v3-0000000000/kit")
+                self.assertFalse(any("tar " in command for command in commands))
+
+        for corrupt in [False, True]:
+            with self.subTest(corrupt=corrupt):
+                attempt(corrupt)
 
 
 if __name__ == "__main__":

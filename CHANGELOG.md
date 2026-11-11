@@ -17,6 +17,8 @@ QEMU avec les bibliothèques de la voiture).
   vérifiée sur Mac/HU, liens d’inode avant remplacement, retour root read-only, logs, état et restauration.
   Écritures réseau locales annoncées : transfert RAM, données/flags propres au projet, deux fichiers de plugin ;
   pas de reboot automatique. [Procédure russe complète](offline/home-shortcut/README-RU.txt).
+- Distribution hors ligne sous forme de dossier prêt sur le Mac, avec transfert récursif du sous-dossier `kit`
+  et vérification SHA-256 de chaque fichier ; aucune archive de distribution créée ni extraite sur le HU.
 
 - Prototype de raccourci d'accueil, désactivé par défaut et limité au HMI `002_146_002` identifié par Build ID.
   `home-shortcut-probe` inspecte l'entrée sans changer le menu ; `home-shortcut` réaffecte temporairement l'entrée

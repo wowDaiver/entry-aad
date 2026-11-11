@@ -1,13 +1,12 @@
 # Copyright (c) 2026 Jiraiya43
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-"""Build a self-contained, plugin-only offline kit from already saved sources and release archives."""
+"""Build a self-contained offline folder from already saved sources and the verified baseline release."""
 
 import hashlib
 import json
 import shutil
 import subprocess
 import tarfile
-import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -130,14 +129,7 @@ def main():
     (kit / "KIT_SHA256SUMS").write_text(
         "".join(sha(p) + "  " + str(p.relative_to(kit)) + "\n" for p in sorted(kit.rglob("*")) if p.is_file())
     )
-    with tarfile.open(dist / "remote-kit.tar.gz", "w:gz", format=tarfile.USTAR_FORMAT) as archive:
-
-        def owner(info):
-            info.uid = info.gid = 0
-            info.uname = info.gname = "root"
-            return info
-
-        archive.add(kit, arcname="kit", filter=owner)
+    shutil.copytree(kit, dist / "kit")
     for name in ["host.py", "README-RU.txt"]:
         shutil.copy2(ROOT / "offline/home-shortcut" / name, dist / name)
     shutil.copy2(ROOT / "LICENSE.md", dist / "LICENSE.md")
@@ -172,14 +164,9 @@ def main():
     }
     (dist / "BUILD-INFO.json").write_text(json.dumps(metadata, indent=2) + "\n")
     (dist / "SHA256SUMS").write_text(
-        "".join(sha(p) + "  " + p.name + "\n" for p in sorted(dist.iterdir()) if p.is_file())
+        "".join(sha(p) + "  " + str(p.relative_to(dist)) + "\n" for p in sorted(dist.rglob("*")) if p.is_file())
     )
-    output = ROOT / "artifacts" / (ID + ".zip")
-    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
-        for p in sorted(dist.iterdir()):
-            archive.write(p, arcname=ID + "/" + p.name)
-    output.with_suffix(".zip.sha256").write_text(sha(output) + "  " + output.name + "\n")
-    print(output)
+    print(dist)
 
 
 if __name__ == "__main__":

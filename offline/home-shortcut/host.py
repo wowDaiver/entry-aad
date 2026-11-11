@@ -92,14 +92,18 @@ class Connection:
         remote = "/tmp/home-shortcut-v3-" + os.urandom(5).hex()
         self.run("umask 077; mkdir " + shlex.quote(remote))
         subprocess.run(
-            ["scp", "-O", *self.options, str(HERE / "remote-kit.tar.gz"), self.dest + ":" + remote + "/kit.tar.gz"],
+            ["scp", "-O", "-r", *self.options, str(HERE / "kit"), self.dest + ":" + remote + "/"],
             check=True,
             timeout=120,
         )
-        actual = self.run("openssl dgst -sha256 " + remote + "/kit.tar.gz").stdout.split()[-1]
-        if actual != digest(HERE / "remote-kit.tar.gz"):
-            raise RuntimeError("Uploaded archive checksum mismatch")
-        self.run("cd " + remote + " && tar -xzf kit.tar.gz")
+        checks = ["set -eu"]
+        for item in sorted((HERE / "kit").rglob("*")):
+            if item.is_file():
+                target = shlex.quote(remote + "/kit/" + str(item.relative_to(HERE / "kit")))
+                checks.append(
+                    "actual=$(openssl dgst -sha256 " + target + '); [ "${actual##* }" = ' + digest(item) + " ]"
+                )
+        self.run("\n".join(checks))
         return remote + "/kit"
 
     def close(self):
@@ -190,7 +194,7 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     verify(HERE, HERE / "SHA256SUMS")
-    for tool in ["ssh", "scp", "tar"]:
+    for tool in ["ssh", "scp"]:
         if not shutil.which(tool):
             raise RuntimeError("Missing local tool: " + tool)
     if args.action == "local":
@@ -224,7 +228,7 @@ def main():
             print("[OBSERVE ONLY] Previous writer: " + remote, flush=True)
             observe_worker(conn, remote, session)
             return 0
-        print("[UPLOAD] Verifying and unpacking the offline kit in HU RAM...", flush=True)
+        print("[UPLOAD] Copying the kit folder to HU RAM and verifying every file...", flush=True)
         remote = conn.stage()
         (session / "connection.txt").write_text(
             "remote_stage=" + remote + "\nbackup=" + BACKUP + "\nhost=" + args.host + "\n"
