@@ -6,9 +6,17 @@ versions selon [SemVer](https://semver.org/lang/fr/).
 Chaque version dit si elle a été **essayée en voiture** ou seulement **testée sur PC** (tests PC, et programmes ARM sous
 QEMU avec les bibliothèques de la voiture).
 
-## [Non publié]
+## [Non publié] · PC
 
-## [Unreleased] · PC
+- Base du prototype synchronisée avec 0.12.0-rc.2 ; conserve le choix USB et son redémarrage différé.
+- Raccourci d’accueil limité à une session connectée, hors appel, marche arrière et arrêt ; déconnexion = restauration.
+- NAV depuis iDrive : lecteur isolé E5.03/C47/C4F, shadow et deux Get en lecture seule vers le contrôleur,
+  puis le chemin Open Android Auto existant. Aucun `vmostConnect` ajouté dans le processus BMW HMI.
+  Le service 0.12 reste inchangé ; pas de lancement AA si déconnecté et pas de suppression de l’événement BMW.
+- Kit autonome : remplace le seul plugin EntryAad et ajoute son lecteur NAV dans le même dossier, sauvegarde
+  vérifiée sur Mac/HU, liens d’inode avant remplacement, retour root read-only, logs, état et restauration.
+  Écritures réseau locales annoncées : transfert RAM, données/flags propres au projet, deux fichiers de plugin ;
+  pas de reboot automatique. [Procédure russe complète](offline/home-shortcut/README-RU.txt).
 
 - Prototype de raccourci d'accueil, désactivé par défaut et limité au HMI `002_146_002` identifié par Build ID.
   `home-shortcut-probe` inspecte l'entrée sans changer le menu ; `home-shortcut` réaffecte temporairement l'entrée

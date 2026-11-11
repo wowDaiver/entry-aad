@@ -192,8 +192,8 @@ void report(int state, const char* message) {
 
 }  // namespace
 
-bool pollHomeShortcut(bool connecting) {
-    const bool enabled = access(contract::kHomeShortcut, F_OK) == 0;
+bool pollHomeShortcut(bool connected) {
+    const bool enabled = connected && access(contract::kHomeShortcut, F_OK) == 0;
     const bool probe = access(contract::kHomeShortcutProbe, F_OK) == 0;
     if (!enabled) {
         if (g_home.active()) {
@@ -247,7 +247,7 @@ bool pollHomeShortcut(bool connecting) {
         report(5, "waiting: home entry missing, hidden or different; no menu change");
         return false;
     }
-    if (!g_home.update(connecting ? "Android Auto : connexion..." : "Android Auto")) {
+    if (!g_home.update("Android Auto")) {
         g_home.detach();
         g_blocked = true;
         report(6, "native entry/thread changed: restored and blocked until home-shortcut is removed");

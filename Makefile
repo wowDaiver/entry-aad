@@ -59,7 +59,7 @@ LIFECYCLE_OBJ = $(PLATFORM_OBJ) platform/evo_touch.o platform/evo_knob.o platfor
 
 VIDEO_LIBS = -l:libxsvideo.so.4 -l:libdrm_omap.so.1 -l:libdrm.so.2 -lpthread -lrt
 
-.PHONY: all daemon hmiapp dev-tools check style clean verify_core verify_binary verify_wireless verify_repo \
+.PHONY: all daemon hmiapp nav-worker dev-tools check style clean verify_core verify_binary verify_wireless verify_repo \
         test-host test-parsers test-spp-host test-kombi-host test-gps-host test-capture-host test-touch-live \
         tests/evo-check-host test-arm-all test-pb-arm-build test-sdr-arm-build test-kombi-arm-build \
         test-session-silence-arm-build test-presentation-arm-build test-wireless-lifecycle-arm-build \
@@ -86,7 +86,7 @@ aa-supervisor: $(SUPERVISOR_OBJ)
 # position independent and hidden: HmiMain3D only looks up pluginAppInfo, the one symbol the library exports.
 HMI_SRC = hmiapp/entry_aa_app.cpp hmiapp/bmw_framework.cpp hmiapp/app_log.cpp hmiapp/app_guards.cpp \
           hmiapp/service_link.cpp hmiapp/car_signals.cpp hmiapp/hold_machine.cpp \
-          hmiapp/home_shortcut.cpp hmiapp/home_shortcut_native.cpp
+          hmiapp/home_shortcut.cpp hmiapp/home_shortcut_native.cpp hmiapp/nav_shortcut.cpp
 HMI_OBJ = $(HMI_SRC:.cpp=.o)
 HMI_LIBDIRS = -L$(SYSROOT)/opt/hmi/lib -Wl,-rpath-link,$(SYSROOT)/opt/hmi/lib
 hmiapp: hmiapp/libEntryAad.so
@@ -97,6 +97,10 @@ hmiapp/libEntryAad.so: $(HMI_OBJ)
 	    $(LDSHLIB) $(HMI_LIBDIRS) -l:libAppFramework.A.so -l:libCoreFramework.A.so -lpthread -ldl
 
 # Read-only diagnostics, run by hand on the car; neither is part of a release.
+nav-worker: hmiapp/nav-shortcut
+hmiapp/nav-shortcut: hmiapp/nav_worker.cpp hmiapp/nav_key.hpp platform/vmost_client.cpp platform/vmost_client.hpp
+	$(CXX) $(CXXFLAGS) hmiapp/nav_worker.cpp platform/vmost_client.cpp -o $@ $(LDSHLIB) -ldl
+
 dev-tools: evo-check evo-capture
 evo-check: $(CHECK_OBJ)
 	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDSHLIB) -l:libdbus-1.so.3 -lpthread -lrt
@@ -144,6 +148,10 @@ test-host: test-parsers test-spp-host test-kombi-host test-gps-host test-capture
            tests/evo-check-host
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_home_shortcut.cpp hmiapp/home_shortcut.cpp -o tests/test-home-shortcut
 	./tests/test-home-shortcut
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_nav_shortcut.cpp hmiapp/nav_shortcut.cpp -ldl -o tests/test-nav-shortcut
+	./tests/test-nav-shortcut
+	python3 tests/test_shortcut_offline.py
+	python3 tests/test_shortcut_host.py
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_evo_elf.cpp -o tests/test-evo-elf
 	if [ -f "$(SPP_FIXTURE_LIB)" ]; then ENTRY_AAD_FIXTURE_LIB="$(SPP_FIXTURE_LIB)" ./tests/test-evo-elf; else ./tests/test-evo-elf; fi
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_spp_snapshot.cpp platform/evo_spp_snapshot.cpp -o tests/test-spp-snapshot
@@ -330,7 +338,7 @@ test-wireless-lifecycle-arm-build: $(CORE_OBJ) $(LIFECYCLE_OBJ)
 
 clean:
 	rm -f $(ARM_OBJ) $(ARM_OBJ:.o=.d) $(HMI_OBJ) $(HMI_OBJ:.o=.d) entry-aad aa-supervisor evo-check evo-capture \
-	    hmiapp/libEntryAad.so hmiapp/EntryAad_ALL_Texts.zip hmiapp/EntryAad_ALL_Images.zip \
+	    hmiapp/libEntryAad.so hmiapp/nav-shortcut hmiapp/EntryAad_ALL_Texts.zip hmiapp/EntryAad_ALL_Images.zip \
 	    tests/test-* tests/evo-check-host tests/*.so
 
 -include $(ARM_OBJ:.o=.d) $(HMI_OBJ:.o=.d)

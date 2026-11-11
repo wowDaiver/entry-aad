@@ -26,6 +26,7 @@
 !/tests/
 !/toolchain/
 !/tools/
+!/offline/
 
 # Build outputs
 *.o
@@ -33,6 +34,7 @@
 *.so
 __pycache__/
 /hmiapp/EntryAad_ALL_*.zip
+/hmiapp/nav-shortcut
 
 # tests/: sources and fixtures only, without the tests of the older kits
 /tests/*
@@ -48,6 +50,7 @@ __pycache__/
 !/tools/evo_check.cpp
 !/tools/aa_supervisor.cpp
 !/tools/format_sources.py
+!/tools/build_home_shortcut_kit.py
 !/tools/package_release.py
 !/tools/verify_binary.py
 !/tools/verify_core.py

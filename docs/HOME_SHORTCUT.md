@@ -1,7 +1,12 @@
 # Accès direct à Android Auto depuis l'accueil
 
 Étude du 10 novembre et prototype du 11 novembre 2026, branche `feat/idrive-home-shortcut`.
-**Prototype désactivé par défaut, testé sur PC et compilé pour ARM. Aucun chargement ni essai sur le HU.**
+**Prototype désactivé par défaut, compilé pour ARM. Les nouvelles fonctions ne sont pas encore essayées sur le HU.**
+
+Le kit autonome pour la base officielle **0.12.0-rc.2** est décrit pas à pas dans
+[README russe hors ligne](../offline/home-shortcut/README-RU.txt). Il inclut sauvegarde Mac/HU,
+contrôles SHA-256, journaux, reprise de lecture après perte SSH et restauration. Les commandes
+`touch` seules ne remplacent ni l’installation du nouveau plugin ni le redémarrage complet du HU.
 
 ## Comportement recherché
 
@@ -14,8 +19,8 @@ la ligne sous Media montrée dans la référence.
 | État au clic | Comportement attendu |
 |---|---|
 | Téléphone connecté, projection en arrière-plan | Montrer la session existante et reprendre la gestion du focus |
-| Connexion en cours | Montrer l'état de connexion, sans lancer un deuxième service |
-| Service arrêté | Démarrer la connexion et montrer son état |
+| Connexion en cours | Restaurer l’entrée native, sans lancer de service |
+| Service arrêté | Restaurer l’entrée native, sans lancer de service |
 | Arrêt en cours | Attendre la fin de l'arrêt |
 | Appel ou marche arrière | Laisser la priorité à l'interface native |
 
@@ -38,9 +43,11 @@ Sinon, il ouvre le menu de l'application et démarre le service s'il est arrêt�
 Le futur accès d'accueil doit partager cette logique de session et de focus,
 avec un clic direct indépendant du réglage historique `entry-direct`. Il ne doit
 pas posséder un second lanceur, un autre canal de contrôle ou sa propre couche vidéo.
-Le prototype utilise `openProjection` et la décision testable `projectionEntryAction` pour la ligne Ouvrir,
-l'entrée directe et le raccourci. Une connexion en cours ouvre son menu sans redémarrer le service ;
-un appel, une marche arrière ou un arrêt en cours bloque la demande.
+Le prototype partage `HoldMachine::showAndHold` et la décision testable `projectionEntryAction`.
+`openConnectedProjection` rappelle seulement une session connectée depuis le raccourci et NAV ;
+il ne peut pas lancer le service si le téléphone se déconnecte entre le clic et son traitement.
+La ligne Démarrer/Ouvrir conserve son comportement 0.12. Un appel, une marche arrière
+ou un arrêt en cours bloque le rappel connecté.
 
 ## Résultats sur la copie du logiciel 002_146_002
 
@@ -108,7 +115,7 @@ aussi dans d'autres menus.
 ## Prototype préparé hors voiture
 
 Le premier prototype réaffecte temporairement **l'entrée native CarPlay de l'accueil** à Android Auto.
-Le libellé devient « Android Auto » ou « Android Auto : connexion... ». L'emplacement exact de cette entrée
+Le libellé devient « Android Auto » uniquement pendant une session connectée autorisée. L'emplacement exact de cette entrée
 dans le layout réel reste à observer : l'analyse ne prouve pas encore qu'elle correspond à la ligne sous
 Media de la référence. L'ajout d'une seconde ligne indépendante et un aperçu AA ne sont pas implémentés.
 
@@ -119,13 +126,12 @@ Media de la référence. L'ajout d'une seconde ligne indépendante et un aperçu
 | `home-shortcut` | Réaffectation expérimentale de l'entrée CarPlay de l'accueil si les vérifications passent |
 
 Le mode actif a priorité si les deux fichiers existent. Les messages `[HomeShortcut]` utilisent le journal
-existant de l'application ; activer aussi `maintenance` pour les conserver. Ni l'installateur ni l'application
-ne créent ces fichiers d'activation.
+existant de l'application ; activer aussi `maintenance` pour les conserver. Les scripts `04-enable` et `08-nav-enable` les activent séparément après vérification.
 
 Retirer `home-shortcut` rend à l'entrée son action et son dernier libellé natifs au prochain poll.
 La même restauration se fait à la finalisation/destruction de l'application. Les autres menus CarPlay
 ne sont pas réaffectés. La fonction Arrêter AA reste dans Media → Android Auto ; arrêter le service AA
-ne désactive pas le raccourci, qui peut ensuite le redémarrer.
+restaure le raccourci natif. Le fichier reste présent pour la prochaine connexion, sans redémarrer AA.
 
 ### Implémentation et refus
 
@@ -187,14 +193,29 @@ absentes. Les contrôles de formatage, ruff, les tests ciblés et le test ABI so
 2. Commencer avec `maintenance` et `home-shortcut-probe` seuls. Ouvrir l'accueil, relever la ligne
    `[HomeShortcut]` et confirmer quel composant correspond au focus natif. Un refus ne doit pas être contourné.
 3. Si le probe correspond à l'interface attendue, tester le mode `home-shortcut` : libellé, molette, tactile,
-   téléphone connecté, connexion en cours et service arrêté. L'ouverture d'une session existante doit passer
-   par `showAndHold`, et son lancement par le superviseur existant.
+   téléphone connecté, connexion en cours et service arrêté. Seule une session connectée doit être rappelée
+   par `showAndHold` ; aucun lancement depuis le raccourci déconnecté.
 4. Vérifier MENU → retour AA, arrêt/redémarrage AA, reconnexion, caméra et appel.
 5. Retirer `home-shortcut`, vérifier le retour du libellé et de l'action CarPlay, puis la réactivation.
    Terminer par la désactivation des deux fichiers et la récupération des journaux.
 
-Aucun accès au véhicule n'est effectué pour préparer ce prototype. Son installation et son activation
-ne font pas partie de cette étape hors ligne.
+Aucun accès au véhicule n’est effectué pour préparer ce prototype. Le kit contient sa procédure d’installation
+et d’activation future, mais n’a pas été exécuté sur le véhicule pendant cette préparation.
+
+
+### NAV depuis iDrive (base 0.12)
+
+`nav-shortcut` active un lecteur isolé installé à côté du plugin. Le plugin le lance avec
+`posix_spawn` et un socket datagramme privé hérité. Le lecteur se termine avec son parent ;
+sa panne bloque les relances jusqu’au retrait/rétablissement du fichier, sans boucle de démarrage.
+`libvmostclient` garde un état global : aucun `vmostConnect` supplémentaire n’est fait dans HmiMain3D.
+
+Le lecteur reçoit les copies E5.03/C47/C4F, avec shadow et deux Get en lecture seule. Les
+doublons, le toucher (4), les états inconnus et la première touche déjà maintenue sont ignorés.
+Un front NAV demande le chemin Open Android Auto seulement si AA est connecté mais masqué,
+hors appel, marche arrière et arrêt. Le service 0.12 conserve ses propres entrées quand AA est visible.
+Il ne s’agit pas de supprimer l’événement BMW : un bref passage par la navigation native est possible.
+`/tmp/entry-aad-nav.log` et les lignes `[NavShortcut]` sont récupérés avant reboot par le kit.
 
 ## Reproduire l'inspection hors voiture
 

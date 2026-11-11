@@ -15,7 +15,8 @@ Le service ne lit aucun réglage dans son environnement : ses valeurs sont fixes
 | `autostart` | Présent : Android Auto démarre avec l'iDrive (case *Démarrage automatique* du menu) |
 | `entry-direct` | Présent : la ligne *Android Auto* de l'iDrive ouvre directement Android Auto, au lieu de son menu |
 | `home-shortcut-probe` | Diagnostic HMI 146 du raccourci d'accueil, sans changer le menu ; voir [prototype](HOME_SHORTCUT.md) |
-| `home-shortcut` | Prototype 146 désactivé par défaut : réaffecte le raccourci CarPlay de l'accueil ; retrait = restauration au prochain poll. [Limites et test](HOME_SHORTCUT.md) |
+| `home-shortcut` | Prototype 146 : réaffecte le raccourci CarPlay seulement si AA est connecté ; retrait/déconnexion = restauration. [Kit hors ligne](../offline/home-shortcut/README-RU.txt) |
+| `nav-shortcut` | Prototype 0.12 : lecteur NAV séparé, retour vers AA connecté depuis iDrive ; retrait = arrêt du lecteur |
 | `kombi-off` | Présent : rien n'est envoyé au compteur ni à la tête haute |
 | `gps-telephone` | Présent : le téléphone garde son propre GPS, celui de la voiture n'est pas transmis |
 | `maintenance` | Présent : l'appli et le service gardent leurs journaux |

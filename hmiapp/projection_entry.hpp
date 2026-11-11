@@ -24,6 +24,10 @@ inline ProjectionEntryAction projectionEntryAction(const ServiceState& service, 
     return service.pid == 0 ? kEntryLaunch : kEntryWait;
 }
 
+inline bool navRecallAllowed(const ServiceState& service, bool stopping, bool call, bool reverse) {
+    return !service.overlay && projectionEntryAction(service, stopping, call, reverse) == kEntryShow;
+}
+
 }  // namespace app
 }  // namespace evo
 #endif

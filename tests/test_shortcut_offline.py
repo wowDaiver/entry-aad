@@ -1,0 +1,197 @@
+# Copyright (c) 2026 Jiraiya43
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+"""Run the real remote installer in quarantined copies, mocking only mounts, loader, process observation and delay.
+
+The same fixture can be exported into an ARM initramfs and run using the original HU BusyBox.
+No production paths or checks are relaxed in the distributed script.
+"""
+
+import hashlib
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PLUGIN = "opt/hmi/data/ro/Plugins/EntryAad/libEntryAad.so"
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def manifest(base, files):
+    return "".join(sha(base / name) + "  " + name + "\n" for name in files)
+
+
+def fixture(root, prefix=None):
+    """prefix is the path inside a guest when exporting, otherwise the quarantined host path."""
+    prefix = prefix or str(root)
+    for name in [
+        "tmp/kit/payload",
+        "tmp/kit/allowed",
+        "var/local/data/AA",
+        "opt/aa",
+        "opt/hmi/data/ro/Plugins/EntryAad",
+        "proc/sys/kernel/random",
+        "mock-bin",
+        "lib",
+    ]:
+        (root / name).mkdir(parents=True, exist_ok=True)
+    original = root / PLUGIN
+    original.write_bytes(b"original-plugin")
+    (root / "opt/aa/entry-aad").write_bytes(b"tested-0.12-service")
+    (root / "opt/aa/aa-supervisor").write_bytes(b"tested-0.12-supervisor")
+    kit = root / "tmp/kit"
+    (kit / "payload/0.12.so").write_bytes(b"prototype-plugin")
+    (kit / "payload/original-0.12.so").write_bytes(original.read_bytes())
+    (kit / "payload/nav-shortcut").write_bytes(b"prototype-nav-reader")
+    (kit / "allowed/upstream-0.12.sha256").write_text(
+        manifest(root, [PLUGIN, "opt/aa/entry-aad", "opt/aa/aa-supervisor"])
+    )
+    (kit / "allowed/upstream-0.12.candidate").write_text("0.12\n")
+    (root / "lib/firmware").write_bytes(b"known-firmware")
+    (kit / "firmware.sha256").write_text(manifest(root, ["lib/firmware"]))
+    (root / "proc/sys/kernel/random/boot_id").write_text("fixture-boot\n")
+    (root / "proc/mounts").write_text(
+        "/dev/fixture / ext4 ro,noatime 0 0\n" + "tmpfs " + prefix + "/tmp tmpfs rw 0 0\n"
+    )
+    source = (ROOT / "offline/home-shortcut/remote.sh").read_text()
+    for path in ["/opt/", "/var/local/", "/proc/", "/lib/ld-linux-armhf.so.3"]:
+        source = source.replace(path, prefix + path)
+    source = source.replace("LOCK=/tmp/", "LOCK=" + prefix + "/tmp/")
+    source = source.replace("/tmp/entry-", prefix + "/tmp/entry-")
+    # Linux would trace the shell interpreter instead of running this deliberately fake loader script.
+    source = source.replace("LD_TRACE_LOADED_OBJECTS=1 LD_WARN=yes LD_BIND_NOW=yes", "SHORTCUT_MOCK_LOADER=1")
+    source = source.replace('"/$relative"', '"' + prefix + '/$relative"')
+    source = source.replace('"$KIT/firmware.sha256" /', '"$KIT/firmware.sha256" "' + prefix + '"')
+    # KIT is physically beneath the fixture's RAM path. No production checks are skipped.
+    (kit / "remote.sh").write_text(source)
+    mock = """#!/bin/sh
+set -eu
+ROOT=PREFIX
+name=${0##*/}
+case "$name" in
+mount)
+    if [ -e "$ROOT/fail-ro" ] && [ "$2" != remount,rw ]; then
+        rm "$ROOT/fail-ro"; exit 1
+    fi
+    if [ "$2" = remount,rw ]; then
+        sed 's/ext4 ro,/ext4 rw,/' "$ROOT/proc/mounts" >"$ROOT/proc/mounts.new"
+    else
+        sed 's/ext4 rw,/ext4 ro,/' "$ROOT/proc/mounts" >"$ROOT/proc/mounts.new"
+    fi
+    /bin/mv "$ROOT/proc/mounts.new" "$ROOT/proc/mounts"
+    ;;
+df) printf 'Filesystem 1K-blocks Used Available Use%% Mounted\\nfixture 10000 1000 9000 10%% /\\n';;
+id) echo 0;;
+pidof) exit 1;;
+sleep|sync) :;;
+mv)
+    if [ -e "$ROOT/fail-publish" ] && [ "$2" = "$ROOT/opt/hmi/data/ro/Plugins/EntryAad/.home-shortcut-v3-new.so" ]; then
+        rm "$ROOT/fail-publish"; exit 1
+    fi
+    exec /bin/mv "$@"
+    ;;
+*) exit 99;;
+esac
+""".replace("PREFIX", "'" + prefix + "'")
+    for name in ["mount", "df", "id", "pidof", "sleep", "sync", "mv"]:
+        path = root / "mock-bin" / name
+        path.write_text(mock)
+        path.chmod(0o755)
+    loader = root / "lib/ld-linux-armhf.so.3"
+    loader.write_text("#!/bin/sh\nprintf 'libAppFramework.A.so\\nlibCoreFramework.A.so\\nlibc.so.6\\n'\n")
+    loader.chmod(0o755)
+    files = [str(p.relative_to(kit)) for p in sorted(kit.rglob("*")) if p.is_file()]
+    (kit / "KIT_SHA256SUMS").write_text(manifest(kit, files))
+    return kit
+
+
+class InstallerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="shortcut-fixture-", dir="/tmp")
+        self.root = Path(self.temp.name).resolve()
+        self.kit = fixture(self.root)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def run_step(self, action):
+        result = subprocess.run(
+            ["/bin/sh", str(self.kit / "remote.sh"), action],
+            env={**os.environ, "PATH": str(self.root / "mock-bin") + ":" + os.environ["PATH"]},
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+        self.output = result.stdout + result.stderr
+        return result.returncode
+
+    def original(self):
+        self.assertEqual((self.root / PLUGIN).read_bytes(), b"original-plugin")
+        self.assertFalse((self.root / Path(PLUGIN).parent / "nav-shortcut").exists())
+        self.assertIn("ext4 ro,", (self.root / "proc/mounts").read_text())
+
+    def test_install_restore_and_loaded_inode_pin(self):
+        old_inode = (self.root / PLUGIN).stat().st_ino
+        self.assertEqual(self.run_step("check"), 0, self.output)
+        self.assertEqual(self.run_step("prepare"), 0, self.output)
+        self.assertEqual(self.run_step("install"), 0, self.output)
+        self.assertIn("PLUGIN_AND_NAV_READER_VERIFIED_ROOT_RO", self.output)
+        pins = list((self.root / Path(PLUGIN).parent).glob(".home-shortcut-v3-*.so"))
+        self.assertTrue(any(p.stat().st_ino == old_inode for p in pins))
+        self.assertEqual((self.root / PLUGIN).read_bytes(), b"prototype-plugin")
+        self.assertEqual((self.root / "opt/aa/entry-aad").read_bytes(), b"tested-0.12-service")
+        self.assertEqual(self.run_step("restore"), 0, self.output)
+        self.original()
+
+    def test_failed_publication_rolls_back_both_files(self):
+        self.assertEqual(self.run_step("prepare"), 0, self.output)
+        (self.root / "fail-publish").touch()
+        self.assertNotEqual(self.run_step("install"), 0, self.output)
+        self.assertIn("AUTOMATIC_ROLLBACK_VERIFIED", self.output)
+        self.original()
+
+    def test_failed_remount_rolls_back_both_files(self):
+        self.assertEqual(self.run_step("prepare"), 0, self.output)
+        (self.root / "fail-ro").touch()
+        self.assertNotEqual(self.run_step("install"), 0, self.output)
+        self.assertIn("AUTOMATIC_ROLLBACK_VERIFIED", self.output)
+        self.original()
+
+    def test_unknown_version_refused_without_root_change(self):
+        (self.root / "opt/aa/entry-aad").write_bytes(b"unknown-version")
+        self.assertNotEqual(self.run_step("prepare"), 0)
+        self.assertIn("UNKNOWN_INSTALLED_VERSION", self.output)
+        self.original()
+
+    def test_bad_payload_refused(self):
+        (self.kit / "payload/0.12.so").write_bytes(b"bad-payload")
+        self.assertNotEqual(self.run_step("prepare"), 0)
+        self.assertIn("Kit checksum mismatch", self.output)
+        self.original()
+
+    def test_bad_backup_refused(self):
+        self.assertEqual(self.run_step("prepare"), 0, self.output)
+        (self.root / "var/local/data/AA/home-shortcut-backup-v3/original.so").write_bytes(b"bad-backup")
+        self.assertNotEqual(self.run_step("install"), 0)
+        self.assertIn("Backup is damaged", self.output)
+        self.original()
+
+    def test_disable_collect_work_with_root_rw(self):
+        data = self.root / "var/local/data/AA"
+        for flag in ["home-shortcut", "home-shortcut-probe", "nav-shortcut"]:
+            (data / flag).touch()
+        mounts = self.root / "proc/mounts"
+        mounts.write_text(mounts.read_text().replace("ext4 ro,", "ext4 rw,"))
+        self.assertEqual(self.run_step("disable"), 0, self.output)
+        self.assertFalse((data / "nav-shortcut").exists())
+        self.assertFalse((data / "home-shortcut").exists())
+        self.assertEqual(self.run_step("collect"), 0, self.output)
+        self.assertIn("ROOT=READ_WRITE", self.output)
+
+
+if __name__ == "__main__":
+    unittest.main()

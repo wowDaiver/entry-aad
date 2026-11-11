@@ -39,6 +39,7 @@
 #include "hold_machine.hpp"
 #include "home_shortcut.hpp"
 #include "mono_clock.hpp"
+#include "nav_shortcut.hpp"
 #include "pending_restart.hpp"
 #include "projection_entry.hpp"
 #include "rhmi_ids.hpp"
@@ -175,27 +176,19 @@ void startServiceOrShow() {
     }
 }
 
-void openProjection(const char* source) {
-    const ProjectionEntryAction action =
-        projectionEntryAction(readServiceState(), stopInProgress(), callActive(), lastGear() == kReverseGear);
-    if (action == kEntryBlocked || !g_runApp) {
-        alog("%s ignored: stop, call, reverse or app not initialized", source);
-    } else if (action == kEntryShow) {
+void openConnectedProjection(const char* source) {
+    if (g_runApp && readyToShow(readServiceState())) {
         g_hold.showAndHold(source, monoSeconds());
     } else {
-        g_runApp->triggerEvent(kEvOpenMenu);
-        if (action == kEntryLaunch) {
-            forgetBootGuard();
-            g_restart.cancel();
-            launchService();
-        }
+        alog("%s ignored: no eligible connected session", source);
     }
 }
 
 AppRunnable g_homeRunnable;
+NavShortcut g_nav;
 void homeWakeRun(void*) {
-    if (g_runApp && pollHomeShortcut(!strcmp(readServiceState().state, "connecting"))) {
-        openProjection("home shortcut");
+    if (g_runApp && pollHomeShortcut(readyToShow(readServiceState()))) {
+        openConnectedProjection("home shortcut");
     }
 }
 void scheduleHomeWake() {
@@ -206,7 +199,18 @@ void scheduleHomeWake() {
 
 bool onStartRow(void*, const bmw::Parcel&) {
     alog("menu: Start (raAction %u)", kActStart);
-    openProjection("Open row");
+    if (stopInProgress()) {
+        alog("start ignored: a stop is in progress");
+        return true;
+    }
+    forgetBootGuard();
+    // Connected: the row reads "Open Android Auto". Same path as the direct entry button (entry-direct), validated on
+    // the car.
+    if (readyToShow(readServiceState())) {
+        g_hold.showAndHold("Open row", monoSeconds());
+        return true;
+    }
+    startServiceOrShow();
     return true;
 }
 
@@ -228,7 +232,7 @@ bool onEntry(void* self, const bmw::Parcel&) {
     ServiceState d = readServiceState();
     alog("entry: Android Auto selected (service %s, pid %d)", d.state, d.pid);
     if (access(contract::kEntryDirect, F_OK) == 0 && readyToShow(d)) {
-        openProjection("entry button");
+        openConnectedProjection("entry button");
         return true;
     }
     app->triggerEvent(kEvOpenMenu);
@@ -297,7 +301,6 @@ void statusRun(void*) {
             alog("link changed: Android Auto has stopped, starting it again over %s",
                  usbCableOn() ? "the USB cable" : "wireless");
             forgetBootGuard();
-            g_restart.cancel();
             launchService();
         } else if (restart == PendingRestart::kGiveUp) {
             alog("link changed: Android Auto still there after %ld s, not started again (Start in the menu)",
@@ -315,8 +318,16 @@ void statusRun(void*) {
         g_shownText = want;
     }
     setConnectingAnimation(app, connecting);
-    if (pollHomeShortcut(connecting)) {
-        openProjection("home shortcut");
+    if (pollHomeShortcut(readyToShow(d))) {
+        openConnectedProjection("home shortcut");
+    }
+    if (g_nav.poll(access(contract::kNavShortcut, F_OK) == 0, contract::kNavShortcutWorker, monoSeconds())) {
+        // Existing 0.12 handles NAV while AA is visible. Here it only recalls an already connected session.
+        if (navRecallAllowed(readServiceState(), stopInProgress(), callActive(), lastGear() == kReverseGear)) {
+            openConnectedProjection("NAV shortcut");
+        } else {
+            alog("[NavShortcut] NAV ignored: AA visible, disconnected, stopping, call or reverse");
+        }
     }
     // Menu: "Stop Android Auto" only while it runs; the call state is (re)sent when the phone connects.
     static int s_stopShown = -1;
@@ -382,6 +393,7 @@ void appOnError(bmw::PluginApp*, unsigned code, const bmw::BasicString<char>& te
 void appOnFinalize(bmw::PluginApp* self) {
     alog("onFinalize");
     closeHomeShortcut();
+    g_nav.close();
     g_runApp = nullptr;
     self->onFinalize();
 }
@@ -411,6 +423,7 @@ void destroyApp(void* app) {
         return;
     }
     closeHomeShortcut();
+    g_nav.close();
     deletePluginApp(app);
     if (app == g_app) {
         g_app = nullptr;

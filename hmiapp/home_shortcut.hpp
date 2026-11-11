@@ -70,7 +70,7 @@ private:
 };
 
 // Reads the two opt-in files before resolving anything. Returns a click to consume on the app's status poll.
-bool pollHomeShortcut(bool connecting);
+bool pollHomeShortcut(bool connected);
 void closeHomeShortcut();
 void setHomeShortcutWake(void (*wake)());  // schedule the app's Runnable without waiting for the status poll
 

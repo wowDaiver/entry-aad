@@ -6,7 +6,7 @@
 
 // The build's name in the logs. No build date: unchanged code gives the same file, so an update can
 // tell that the iDrive needs no restart.
-#define ENTRY_AA_APP_VERSION "entryaad-app-10"
+#define ENTRY_AA_APP_VERSION "entryaad-app-10+shortcuts-v3"
 
 namespace evo {
 namespace app {

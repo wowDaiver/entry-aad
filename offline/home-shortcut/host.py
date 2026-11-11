@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Jiraiya43
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+"""Offline SSH helper: explicit actions, verified Mac backup before installing, no automatic reboot."""
+
+import argparse
+import atexit
+import hashlib
+import ipaddress
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+BACKUP = "/var/local/data/AA/home-shortcut-backup-v3"
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def verify(directory, manifest):
+    lines = manifest.read_text().splitlines()
+    if not lines:
+        raise RuntimeError("Empty checksum manifest: " + str(manifest))
+    for line in lines:
+        expected, relative = line.split(maxsplit=1)
+        path = Path(relative)
+        if path.is_absolute() or ".." in path.parts:
+            raise RuntimeError("Invalid checksum path")
+        item = directory / path
+        if item.is_symlink() or not item.is_file() or digest(item) != expected:
+            raise RuntimeError("Checksum mismatch: " + relative)
+
+
+class Tee:
+    def __init__(self, terminal, log):
+        self.terminal = terminal
+        self.log = log
+
+    def write(self, value):
+        self.log.write(value)
+        return self.terminal.write(value)
+
+    def flush(self):
+        self.log.flush()
+        self.terminal.flush()
+
+
+class Connection:
+    def __init__(self, host):
+        ipaddress.IPv4Address(host)
+        self.temp = tempfile.TemporaryDirectory(prefix="home-shortcut-", dir="/tmp")
+        self.options = [
+            "-o",
+            "ControlPath=" + self.temp.name + "/s",
+            "-o",
+            "ConnectTimeout=8",
+            "-o",
+            "ServerAliveInterval=5",
+            "-o",
+            "ServerAliveCountMax=3",
+        ]
+        self.dest = "root@" + host
+        subprocess.run(["ssh", *self.options, "-o", "StrictHostKeyChecking=ask", "-MNf", self.dest], check=True)
+        atexit.register(self.close)
+
+    def run(self, command, check=True):
+        return subprocess.run(
+            ["ssh", *self.options, self.dest, command],
+            check=check,
+            text=True,
+            errors="replace",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=45,
+        )
+
+    def get(self, source, destination):
+        subprocess.run(
+            ["scp", "-O", "-r", *self.options, self.dest + ":" + source, str(destination)], check=True, timeout=120
+        )
+
+    def stage(self):
+        remote = "/tmp/home-shortcut-v3-" + os.urandom(5).hex()
+        self.run("umask 077; mkdir " + shlex.quote(remote))
+        subprocess.run(
+            ["scp", "-O", *self.options, str(HERE / "remote-kit.tar.gz"), self.dest + ":" + remote + "/kit.tar.gz"],
+            check=True,
+            timeout=120,
+        )
+        actual = self.run("openssl dgst -sha256 " + remote + "/kit.tar.gz").stdout.split()[-1]
+        if actual != digest(HERE / "remote-kit.tar.gz"):
+            raise RuntimeError("Uploaded archive checksum mismatch")
+        self.run("cd " + remote + " && tar -xzf kit.tar.gz")
+        return remote + "/kit"
+
+    def close(self):
+        if self.temp is not None:
+            try:
+                subprocess.run(
+                    ["ssh", *self.options, "-O", "exit", self.dest],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass  # Closing an already lost control connection must not hide the action result.
+            finally:
+                self.temp.cleanup()
+                self.temp = None
+
+
+def worker(conn, remote, action, session):
+    body = "sh " + shlex.quote(remote + "/remote.sh") + " " + action
+    body += '; rc=$?; printf "%s\\n" "$rc" >' + shlex.quote(remote + "/reports/worker.exit")
+    launch = "sh -c " + shlex.quote(body) + " >" + remote + "/reports/worker.log 2>&1 </dev/null &"
+    conn.run(
+        "mkdir -p "
+        + remote
+        + "/reports; if command -v nohup >/dev/null 2>&1; then nohup "
+        + launch
+        + " else busybox nohup "
+        + launch
+        + " fi"
+    )
+    print("[RUNNING] Writer started. Do not reboot or start a second writer.", flush=True)
+    observe_worker(conn, remote, session)
+
+
+def observe_worker(conn, remote, session):
+    deadline = time.monotonic() + 120
+    shown = ""
+    while time.monotonic() < deadline:
+        try:
+            log = conn.run("cat " + remote + "/reports/worker.log 2>/dev/null || :").stdout
+            if log != shown:
+                print(log[len(shown) :] if log.startswith(shown) else log, end="", flush=True)
+                shown = log
+            result = conn.run(
+                "if [ -f " + remote + "/reports/worker.exit ]; then cat " + remote + "/reports/worker.exit; fi"
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise RuntimeError(
+                "SSH lost. Writer may still run. Its log is " + remote + "/reports/worker.log"
+            ) from error
+        if result.stdout.strip():
+            code = int(result.stdout.strip())
+            conn.get(remote + "/reports", session)
+            final_log = (session / "reports/worker.log").read_text()
+            if final_log != shown:
+                print(final_log[len(shown) :] if final_log.startswith(shown) else final_log, end="", flush=True)
+            print("[FINISHED] Writer exit=" + str(code), flush=True)
+            if code:
+                raise RuntimeError("Writer failed. Backup retained; see reports. Do not enable the button.")
+            if "PLUGIN_AND_NAV_READER_VERIFIED_ROOT_RO_FULL_HU_REBOOT_REQUIRED" not in final_log:
+                raise RuntimeError("Writer exited without verified read-only completion. Collect logs before reboot.")
+            return
+        time.sleep(1)
+    raise RuntimeError("Writer has not completed. Read " + remote + "/reports/worker.log before any next action.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "action",
+        choices=[
+            "local",
+            "check",
+            "install",
+            "diagnose",
+            "enable",
+            "disable",
+            "restore",
+            "collect",
+            "nav-enable",
+            "nav-disable",
+            "status",
+            "resume",
+        ],
+    )
+    parser.add_argument("host", nargs="?", default="169.254.1.0")
+    args = parser.parse_args()
+    os.umask(0o077)
+    verify(HERE, HERE / "SHA256SUMS")
+    for tool in ["ssh", "scp", "tar"]:
+        if not shutil.which(tool):
+            raise RuntimeError("Missing local tool: " + tool)
+    if args.action == "local":
+        print("LOCAL_READY: all files verified; no internet or downloads are needed at the car.")
+        return 0
+    session = HERE / "reports" / (datetime.now().strftime("%Y%m%d-%H%M%S-%f") + "-" + args.action)
+    session.mkdir(parents=True)
+    log = (session / "console.log").open("a", buffering=1)
+    sys.stdout = Tee(sys.stdout, log)
+    print("REPORT_SESSION: " + str(session), flush=True)
+    print(
+        "Offline kit: " + args.action + ". Enter the root password at the SSH prompt (input is invisible).", flush=True
+    )
+    conn = Connection(args.host)
+    try:
+        if args.action == "resume":
+            records = sorted(
+                p
+                for p in (HERE / "reports").glob("*-*/connection.txt")
+                if p.parent.name.endswith(("-install", "-restore"))
+            )
+            if not records:
+                raise RuntimeError("No prior install/restore session found; use 07-collect.")
+            record = records[-1].read_text()
+            values = dict(line.split("=", 1) for line in record.splitlines())
+            if values.get("host") != args.host:
+                raise RuntimeError("Previous writer used a different HU address")
+            remote = values["remote_stage"]
+            if not re.fullmatch(r"/tmp/home-shortcut-v3-[0-9a-f]{10}/kit", remote):
+                raise RuntimeError("Invalid previous stage path")
+            print("[OBSERVE ONLY] Previous writer: " + remote, flush=True)
+            observe_worker(conn, remote, session)
+            return 0
+        print("[UPLOAD] Verifying and unpacking the offline kit in HU RAM...", flush=True)
+        remote = conn.stage()
+        (session / "connection.txt").write_text(
+            "remote_stage=" + remote + "\nbackup=" + BACKUP + "\nhost=" + args.host + "\n"
+        )
+        if args.action == "install":
+            result = conn.run("sh " + remote + "/remote.sh prepare", check=False)
+            (session / "prepare.log").write_text(result.stdout)
+            print(result.stdout)
+            if result.returncode:
+                raise RuntimeError("Preparation refused; system plugin was not replaced.")
+            conn.get(BACKUP, session)
+            saved = session / Path(BACKUP).name
+            verify(saved, saved / "SHA256SUMS")
+            print("MAC_BACKUP_VERIFIED: " + str(saved), flush=True)
+        if args.action in ("install", "restore"):
+            worker(conn, remote, args.action, session)
+            print(
+                "NEXT: manually fully reboot HU, reconnect, then run 03-diagnose (install) "
+                "or test original AA (restore)."
+            )
+        else:
+            result = conn.run("sh " + remote + "/remote.sh " + args.action, check=False)
+            (session / (args.action + ".log")).write_text(result.stdout)
+            print(result.stdout)
+            try:
+                conn.get(remote + "/reports", session)
+            except (OSError, subprocess.SubprocessError):
+                print("Could not copy reports; remote path: " + remote + "/reports")
+            if result.returncode:
+                raise RuntimeError("Step did not pass. Follow the STOP message above; no success is implied.")
+        print("REPORTS: " + str(session))
+    finally:
+        print("REPORTS: " + str(session), flush=True)
+        conn.close()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+        print("STOP: " + str(error), flush=True)
+        raise SystemExit(1) from error
