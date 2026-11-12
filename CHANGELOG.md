@@ -6,8 +6,13 @@ versions selon [SemVer](https://semver.org/lang/fr/).
 Chaque version dit si elle a été **essayée en voiture** ou seulement **testée sur PC** (tests PC, et programmes ARM sous
 QEMU avec les bibliothèques de la voiture).
 
-## [Non publié] · PC
+## [Non publié] · PC et essai NAV sur HU 146
 
+- Essai du 2026-11-12 sur HU 146 : NAV rappelle AA connecté, y compris après MENU et une nouvelle connexion ;
+  après Arrêter AA, NAV reste BMW sans lancer AA. Confirmé par l’utilisateur et les journaux ; appel/marche arrière
+  et longue durée non essayés. Le probe d’accueil ne trouve pas le focus `0x2535`, même sur l’accueil à tuiles :
+  aucun raccourci d’accueil activé. Redémarrage SSH suivi d’un écran noir ; menu et SSH restaurés par redémarrage
+  matériel, cause non établie. [Compte rendu](docs/HOME_SHORTCUT.md#essai-sur-le-hu-146--12-novembre-2026).
 - Base du prototype synchronisée avec 0.12.0-rc.2 ; conserve le choix USB et son redémarrage différé.
 - Raccourci d’accueil limité à une session connectée, hors appel, marche arrière et arrêt ; déconnexion = restauration.
 - NAV depuis iDrive : lecteur isolé E5.03/C47/C4F, shadow et deux Get en lecture seule vers le contrôleur,

@@ -1,12 +1,32 @@
 # Accès direct à Android Auto depuis l'accueil
 
 Étude du 10 novembre et prototype du 11 novembre 2026, branche `feat/idrive-home-shortcut`.
-**Prototype désactivé par défaut, compilé pour ARM. Les nouvelles fonctions ne sont pas encore essayées sur le HU.**
+**NAV essayée sur HU 146 le 12 novembre 2026. Le prototype d’accueil ne trouve pas son entrée native ; il reste désactivé.**
 
 Le kit autonome pour la base officielle **0.12.0-rc.2** est décrit pas à pas dans
 [README russe hors ligne](../offline/home-shortcut/README-RU.txt). Il inclut sauvegarde Mac/HU,
 contrôles SHA-256, journaux, reprise de lecture après perte SSH et restauration. Les commandes
 `touch` seules ne remplacent ni l’installation du nouveau plugin ni le redémarrage complet du HU.
+
+## Essai sur le HU 146 — 12 novembre 2026
+
+La base officielle 0.12.0-rc.2 et les trois fichiers HMI/App/Core ont été vérifiés par SHA-256 avant installation.
+Le plugin `entryaad-app-10+shortcuts-v3` est chargé ; le `onInit` natif retourne 1. Le root ext4 est revenu en lecture seule.
+
+NAV est confirmée en voiture par l’utilisateur et par les journaux : retour vers la session AA existante depuis iDrive,
+plusieurs MENU → NAV, navigation BMW seule après Arrêter AA sans relancer AA, puis retour AA après une nouvelle connexion.
+Le lecteur vMOST reste le même pendant l’arrêt et la relance de la session AA. Il reste activé sur ce HU.
+Les gardes appel/marche arrière, le démarrage suivant du véhicule et une longue durée ne sont pas validés par cet essai.
+
+Deux probes, dont un avec l’accueil à tuiles affiché, retournent `focus 0x2535 not built yet`.
+Le lookup natif ne trouve donc pas l’entrée attendue : absence réelle et limite de ce lookup restent à distinguer.
+Ni réaffectation, ni clic sur un raccourci AA d’accueil ne sont validés. `home-shortcut` et `home-shortcut-probe` ont été retirés.
+Il faut un autre chemin d’enregistrement ou une recherche native corrigée ; ne pas forcer la disponibilité ou le codage.
+
+Après la commande SSH `reboot`, l’écran est resté noir et SSH a été indisponible (reset avant authentification, puis timeout).
+Un redémarrage matériel par l’utilisateur a rendu le menu et SSH ; le nouveau plugin a ensuite été chargé avec succès.
+La cause de cet incident de redémarrage n’est pas établie. La procédure conseille désormais le redémarrage matériel habituel.
+Les journaux privés et les sauvegardes restent dans `artifacts/entry-aad-shortcuts-0.12-offline-v3/reports`, hors git.
 
 ## Comportement recherché
 
