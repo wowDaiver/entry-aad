@@ -1,12 +1,12 @@
-ANDROID AUTO 0.12 — ОБЩИЙ КОМПЛЕКТ v3, НАТИВНАЯ КНОПКА CARLIFE
-Офлайн-прототип. На машине кнопка ещё НЕ проверена. Интернет для шагов не нужен.
+ANDROID AUTO 0.12 — ОБЩИЙ КОМПЛЕКТ v4, НАТИВНАЯ КНОПКА CARLIFE
+Проверено на ГУ 146: кнопка, нажатие, Stop/reconnect и NAV работают. Интернет для шагов не нужен.
 Комплект — папка на этом Mac; архивов не создаём.
 
 ЗАПУСКАТЬ ЭТУ ПАПКУ
-/Users/a.perkhunov/bmw/entrynav2-wireless-aa/development/entry-aad-home-shortcut/artifacts/entry-aad-combined-20261112-v3-carlife
+/Users/a.perkhunov/bmw/entrynav2-wireless-aa/development/entry-aad-home-shortcut/artifacts/entry-aad-combined-20261112-v4-hu146
 
 Открой Terminal и выполни:
-cd /Users/a.perkhunov/bmw/entrynav2-wireless-aa/development/entry-aad-home-shortcut/artifacts/entry-aad-combined-20261112-v3-carlife
+cd /Users/a.perkhunov/bmw/entrynav2-wireless-aa/development/entry-aad-home-shortcut/artifacts/entry-aad-combined-20261112-v4-hu146
 
 ЧТО ВНУТРИ
 - Сервис со стрелками и USB background: тот же бинарный файл 2ee9ff03…, который
@@ -89,10 +89,10 @@ sh ./09-nav-disable.sh — только NAV OFF; если CarLife ON, общий
 ГУ: /var/local/data/AA/combined-service-backup-20261112 (прежний сервис).
 Mac: reports/…-install / reports/…-service-install в использованной папке комплекта.
 Старые папки v1/v2 и их reports сохранять как историю и резервные копии;
-для нового испытания запускать только указанную выше v3-carlife.
+для нового испытания запускать только указанную выше v4-hu146.
 
 ОГРАНИЧЕНИЯ
-Источник механизма — issue #55 NBT Evo, у нас EntryNav2/Linux. Перенос собран
-и проверяется локально; результат на другой модели не является проверкой на нашей.
+Источник механизма — issue #55 NBT Evo, у нас EntryNav2/Linux. Перенос проверен
+на нашем ГУ 146: кнопка и NAV работают, Stop скрывает кнопку, reconnect возвращает.
 Следующий сеанс нужен для проверки ABI на ГУ, позиции кнопки, нажатия, Stop/reconnect.
 Название Android Auto и значок отдельно обсудим после подтверждения работы слота.

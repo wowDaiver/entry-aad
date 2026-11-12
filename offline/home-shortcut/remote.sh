@@ -23,6 +23,7 @@ sha() {
     printf '%s\n' "$value"
 }
 regular() { [ -f "$1" ] && [ ! -L "$1" ]; }
+hash_list() { awk -v h="$1" '$0==h {found=1} END {exit !found}' "$2"; }
 verify() {
     checked=0
     while read -r expected relative; do
@@ -62,7 +63,7 @@ profile() {
                 [ "$actual" = "$(cat "$KIT/allowed/$name.previous")" ]; then
                 :
             elif [ "/$relative" = "$PLUGIN" ] && regular "$KIT/allowed/$name.upgrade" &&
-                grep -qx "$actual" "$KIT/allowed/$name.upgrade"; then
+                hash_list "$actual" "$KIT/allowed/$name.upgrade"; then
                 :
             elif [ "/$relative" = /opt/aa/entry-aad ] && regular "$KIT/allowed/$name.service" &&
                 [ "$actual" = "$(cat "$KIT/allowed/$name.service")" ]; then
@@ -95,7 +96,7 @@ preflight() {
         regular "$HELPER" || die 'UNKNOWN_NAV_HELPER: nothing overwritten'
         helper_hash=$(sha "$HELPER")
         if [ "$helper_hash" != "$(sha "$KIT/payload/nav-shortcut")" ]; then
-            regular "$KIT/allowed/helpers" && grep -qx "$helper_hash" "$KIT/allowed/helpers" ||
+            regular "$KIT/allowed/helpers" && hash_list "$helper_hash" "$KIT/allowed/helpers" ||
                 die 'UNKNOWN_NAV_HELPER: nothing overwritten'
         fi
     fi

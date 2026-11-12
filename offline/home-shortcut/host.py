@@ -258,8 +258,8 @@ def main():
         elif args.action in ("install", "restore", "restore-nav"):
             worker(conn, remote, args.action, session)
             print(
-                "NEXT: manually fully reboot HU, reconnect, then run 03-diagnose (install) "
-                "or test original AA (restore)."
+                "NEXT: fully reboot HU and reconnect. For install: Start AA, then 15-carlife-enable. "
+                "For restore/restore-nav: check restored AA/NAV."
             )
         else:
             result = conn.run("sh " + remote + "/remote.sh " + args.action, check=False)

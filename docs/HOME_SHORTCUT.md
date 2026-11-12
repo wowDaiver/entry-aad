@@ -2,14 +2,14 @@
 
 Étude du 10 novembre et prototype du 11 novembre 2026, branche `feat/idrive-home-shortcut`.
 **NAV, flèches et maintien USB en arrière-plan confirmés le 12 novembre 2026.
-Le chemin de tuile séparée a été supprimé. Le nouveau provider CarLife est un prototype PC, pas encore essayé sur HU.**
+Le chemin de tuile séparée a été supprimé. Le provider CarLife fonctionne sur le HU 146 : bouton, appui, Stop/reconnexion et NAV confirmés par l’utilisateur.**
 
 Le kit autonome pour la base officielle **0.12.0-rc.2** est décrit pas à pas dans
 [README russe hors ligne](../offline/home-shortcut/README-RU.txt). Il inclut sauvegarde Mac/HU,
 contrôles SHA-256, journaux, reprise de lecture après perte SSH et restauration. Les commandes
 `touch` seules ne remplacent ni l’installation du nouveau plugin ni le redémarrage complet du HU.
 
-## Nouveau chemin natif CarLife — prototype PC du 12 novembre
+## Nouveau chemin natif CarLife — essai confirmé le 12 novembre
 
 [Issue #55](https://github.com/Sq00ky/Supra-iDrive6-Android-Auto/issues/55) décrit le mécanisme trouvé par
 RRudkinp : déclarer le device MOST 0x2471 (FB 0x24, instance 0x71) afin que HMI expose son propre slot CarLife.
@@ -26,16 +26,30 @@ Notre code Linux utilise `libvmostclient`, indépendamment du transport DSI QNX.
   gardes que le menu (session connectée, arrêt, appel, marche arrière), sans lancement d'une nouvelle session.
 - Retrait du flag ou SIGTERM : masquage puis désenregistrement de notre seul provider ; NAV reste indépendant.
 - Aucun changement du text.db, des images, du codage ni des services BMW. Le premier essai garde le nom et l'icône
-  CarLife / « n. t. a. (ASIA) ». La position exacte, l'éventuelle dépendance au codage et l'appui restent à vérifier.
+  CarLife / « n. t. a. (ASIA) ». Le bouton est apparu au bon emplacement et l’appui ouvre AA ; aucun changement du codage n’a été nécessaire.
 
 Le callback 146 `CHmiCarLifeManagerClient::onCarLifeAppStateChanged` à 0x025f5c60 confirme statiquement l'inversion
 0/1 vers la disponibilité. L'API locale de `libvmostclient.so.1.6.0` a été inspectée ; son SHA-256 attendu est
-3f21df3319e5a4f5ad4e79fbc89f77b797f2dd4c724270a50036ddbede2d7d7c.
-Le kit refuse l'activation si la bibliothèque du HU diffère. Ce contrôle n'a pas encore été fait en voiture,
-la liaison ENET ayant été débranchée avant cette étape. Aucune réussite NBT Evo ne prouve le fonctionnement EntryNav2.
+82e7c8b8649eacd39fad85b9f7c5f1c8713ce61c3a8d3021614208ba52e75e3f.
+Le kit refuse l'activation si la bibliothèque du HU diffère. Copie locale autorisée et vérification en ligne :
+.text et .dynsym identiques au SDK, .rodata ne change que par les chaînes du chemin de compilation.
+Le profil v4 accepte le SHA exact du HU. BusyBox grep -x a refusé une ligne pourtant identique ; les listes de
+hashes utilisent donc une comparaison littérale awk, sans assouplir les profils autorisés. L’essai EntryNav2 a ensuite confirmé le fonctionnement, indépendamment des résultats NBT Evo.
 
 Tests courts : protocole et état avec ASan/UBSan sur PC ; worker ARM sous QEMU avec faux serveur MOST,
 appui HOME distinct de NAV, déconnexion, refus d'un slot occupé et nettoyage sur SIGTERM. Pas de test longue durée.
+
+
+### Résultat en ligne du profil v4
+
+HU 146, nouveau boot et mapping du plugin vérifiés après un unique reboot SSH.
+L’utilisateur confirme le bouton natif présent, trois appuis visibles dans les logs HMI, puis disparition à Stop,
+retour après reconnexion et NAV fonctionnel. Le contrôleur réel appris par MOST est 0x0100 ; CF1 Status=0/1
+et CE8 ont été observés. Le worker reçoit aussi les appuis depuis la source Media. Root read-only à la fin.
+Le service reste exactement 2ee9ff034217dc1750e6faa6329653dbd9cb0e5e60fdd8a00aed15fc7c6161bb.
+Plugin : a84229a967b850b6bce4f38b9d813640c5c9f93316923801aad2b4599772257e.
+Worker : 79385a845e9356a41dfc45d8cf90d8e1e1d344d87ba8b504e00fc5d95c0cee1a.
+Les ressources stock affichent encore « n.t.a. (ASIA) » et l’icône CarLife ; personnalisation non appliquée.
 
 ## Essai sur le HU 146 — 12 novembre 2026
 

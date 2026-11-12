@@ -24,7 +24,7 @@ FILES = ["opt/aa/entry-aad", "opt/aa/aa-supervisor"] + [
         "EntryAad_ALL_Texts.zip",
     ]
 ]
-ID = "entry-aad-combined-20261112-v3-carlife"
+ID = "entry-aad-combined-20261112-v4-hu146"
 
 
 def sha(path):
@@ -93,7 +93,7 @@ def build_012(build):
 
 
 def main():
-    build = ROOT / "artifacts/combined-20261112-build-v3-carlife"
+    build = ROOT / "artifacts/combined-20261112-build-v4-hu146"
     require(not build.exists(), "Build directory already exists; preserve its evidence or use a new clean worktree")
     build.mkdir(parents=True)
     new = archive_files(
@@ -137,7 +137,7 @@ def main():
     shutil.copy2(previous_worker, kit / "payload/previous-nav-shortcut")
     (kit / "allowed/helpers").write_text(sha(worker) + "\n" + sha(previous_worker) + "\n")
     (kit / "vmost.sha256").write_text(
-        "3f21df3319e5a4f5ad4e79fbc89f77b797f2dd4c724270a50036ddbede2d7d7c  " "usr/local/lib/libvmostclient.so.1.6.0\n"
+        "82e7c8b8649eacd39fad85b9f7c5f1c8713ce61c3a8d3021614208ba52e75e3f  " "usr/local/lib/libvmostclient.so.1.6.0\n"
     )
     (kit / "allowed/upstream-0.12.previous").write_text(sha(previous) + "\n")
     (kit / "payload/original-0.12.so").write_bytes(new[PLUGIN])

@@ -211,6 +211,10 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("ext4 ro,", (self.root / "proc/mounts").read_text())
 
     def test_upgrade_installed_v4(self):
+        # The real HU's BusyBox grep -x rejects even equal SHA lines; reproduce it without weakening checks.
+        grep = self.root / "mock-bin/grep"
+        grep.write_text('#!/bin/sh\nfor arg; do case "$arg" in -x|-qx) exit 1;; esac; done\nexec /usr/bin/grep "$@"\n')
+        grep.chmod(0o755)
         plugin = self.root / PLUGIN
         plugin.write_bytes(b"installed-owned-v4")
         (self.root / "var/local/data/AA/nav-shortcut").touch()
