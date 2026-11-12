@@ -10,7 +10,8 @@ QEMU avec les bibliothèques de la voiture).
 
 - Essai v4 : chargement et NAV confirmés, publication d'accueil refusée avant modification du menu.
   v5 résout les fonctions via le handle de libhmicom, pour éviter les adresses PLT canoniques de HmiMain3D.
-  Les contrôles du Build ID et des adresses exactes restent obligatoires. Essai du bouton encore en cours.
+  Le proc unit vient du CHmiGenMessenger vérifié de l'adapter, et non du champ d'un autre sous-objet.
+  Les contrôles du Build ID, des adresses et des vtables restent obligatoires. Essai du bouton encore en cours.
 
 - Prototype accueil v4 : entrée propre `0x7ff1` dans le provider state 1, opérations routées par
   `CHmiCoroutineExecuteEvent` vers le proc unit natif, hors du thread `bmw::Looper` du PluginApp.

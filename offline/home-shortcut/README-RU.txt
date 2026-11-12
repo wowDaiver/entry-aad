@@ -16,7 +16,8 @@ PLUGIN_AND_NAV_READER_VERIFIED_ROOT_RO_FULL_HU_REBOOT_REQUIRED и exit=0 →
 
 В v4 HMI обнаружил несовпадение диспетчера до изменения меню. v5 ищет функции
 через дескриптор загруженной libhmicom: RTLD_DEFAULT может возвращать PLT HMI.
-Проверка Build ID и точных адресов библиотеки сохранена.
+Проверка Build ID и точных адресов библиотеки сохранена. Очередь берётся из
+проверенного CHmiGenMessenger адаптера, vtable AppProcUnit проверяется.
 
 ЧЕМ v5 ОТЛИЧАЕТСЯ
 В v3 NAV проверен на машине, но отсутствующий CarPlay focus 0x2535 не дал ярлык.

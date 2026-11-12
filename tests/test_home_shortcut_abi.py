@@ -83,6 +83,12 @@ def main():
     va, size = symbols["_ZTV20CHmiMenuProviderBase"]
     provider = struct.unpack("<38I", mapped_bytes(args.hmi.read_bytes(), va, size))
     require(provider[8] == symbols["_ZN20CHmiMenuProviderBase12getMenuEntryEj"][0], "provider get slot")
+    dispatch = (ROOT / "hmiapp/home_dispatch.cpp").read_text()
+    queue_profile = re.findall(r'homeSymbol146\("([^"]+)",\s*(0x[0-9a-f]+)\)', dispatch)
+    require(len(queue_profile) == 6, "dispatcher symbol profile incomplete")
+    for name, address in queue_profile:
+        require(name in symbols and symbols[name][0] == int(address, 16), "dispatcher symbol mismatch: " + name)
+    print("PASS 6 native dispatcher symbols including messenger and AppProcUnit vtables")
     print("PASS 146 Build ID, 19 named APIs, 66-word vtable and four replaced slots (static only)")
     print("PASS 15 owned-entry APIs, native main-menu vtable and provider get slot")
 

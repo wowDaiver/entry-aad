@@ -284,3 +284,19 @@ Le dossier prêt est `artifacts/entry-aad-shortcuts-0.12-offline-v4` ; suivre
 restaure le plugin v3 validé avec NAV actif et accueil désactivé ; le script `06-restore.sh`
 restaure la base officielle sauvegardée. Chaque changement de plugin nécessite un redémarrage
 matériel complet du HU, jamais lancé automatiquement par le kit.
+
+
+### Suite de l'essai : v4 chargé, correctif v5
+
+Le redémarrage SSH du second essai est confirmé par un nouveau boot_id, mais seulement après
+une longue attente : les resets SSH initiaux et l'absence de réaction immédiate de l'écran
+n'indiquaient pas encore son résultat. Le v4 retourne onInit=1 et redémarre le lecteur NAV.
+Son probe refuse le dispatcher avant toute publication. Les adresses PLT canoniques de
+HmiMain3D imposent une résolution via le handle de la libhmicom déjà chargée.
+
+La vérification limitée des pointeurs du propre plugin/connector et le constructeur 146
+confirment CHmiGenMessenger à adapter+0x108 ; init conserve le proc unit sortant à +0x10.
+CommAdapterBase est un sous-objet à +0x54, et son champ optionnel proc unit est nul ici.
+v5 prend la même queue que les invoke natifs, vérifie les vtables messenger/AppProcUnit,
+et conserve les contrôles Build ID/adresses. La copie de code BMW reste locale ignorée.
+La publication et l'interaction restent à vérifier avec v5.

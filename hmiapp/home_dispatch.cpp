@@ -41,7 +41,6 @@ void** g_eventTable = nullptr;
 unsigned short* g_eventGroup = nullptr;
 void (*g_setCoroutine)(void*, const void*) = nullptr;
 void* (*g_currentProcUnit)() = nullptr;
-void* (*g_getProcUnit)(void*) = nullptr;
 
 #if defined(__linux__) && defined(__arm__)
 struct Module {
@@ -128,11 +127,12 @@ bool prepare() {
     g_eventTable = static_cast<void**>(homeSymbol146("_ZTV25CHmiCoroutineExecuteEvent", 0x040f1e98));
     g_eventGroup =
         static_cast<unsigned short*>(homeSymbol146("_ZN25CHmiCoroutineExecuteEvent10EVENTGROUPE", 0x040f26ac));
-    g_getProcUnit =
-        reinterpret_cast<void* (*)(void*)>(homeSymbol146("_ZNK15CommAdapterBase11getProcUnitEv", 0x0344f2d7));
     void** connectorTable = static_cast<void**>(homeSymbol146("_ZTV24CLocalPluginAppConnector", 0x040c8198));
     void** adapterTable = static_cast<void**>(homeSymbol146("_ZTV17CLocalCommAdapter", 0x040c8380));
-    if (!g_eventTable || !g_eventGroup || !*g_eventGroup || !g_getProcUnit || !connectorTable || !adapterTable) {
+    void** messengerTable = static_cast<void**>(homeSymbol146("_ZTV16CHmiGenMessenger", 0x040c8800));
+    void** procTable = static_cast<void**>(homeSymbol146("_ZTV15CHmiAppProcUnit", 0x0367c1c0));
+    if (!g_eventTable || !g_eventGroup || !*g_eventGroup || !connectorTable || !adapterTable || !messengerTable ||
+        !procTable) {
         return false;
     }
     void* connector = nullptr;
@@ -149,8 +149,21 @@ bool prepare() {
              adapter ? *static_cast<void***>(adapter) : nullptr);
         return false;
     }
-    g_procUnit = g_getProcUnit(adapter);
-    return g_procUnit != nullptr;
+    // CLocalCommAdapter constructs CHmiGenMessenger at +0x108. Its init stores getHmiProcUnit() at
+    // messenger+0x10; every invoke queues to that exact pointer (virtual slot 5). CommAdapterBase is
+    // a different subobject at +0x54 and its optional proc-unit field is not this outgoing queue.
+    void* messenger = static_cast<unsigned char*>(adapter) + 0x108;
+    if (*static_cast<void***>(messenger) != messengerTable + 2) {
+        alog("[HomeOwned] refused: native messenger table differs");
+        return false;
+    }
+    memcpy(&g_procUnit, static_cast<unsigned char*>(messenger) + 0x10, sizeof(g_procUnit));
+    if (!g_procUnit || *static_cast<void***>(g_procUnit) != procTable + 2) {
+        alog("[HomeOwned] refused: native AppProcUnit table differs (unit=%p)", g_procUnit);
+        g_procUnit = nullptr;
+        return false;
+    }
+    return true;
 }
 #else
 bool prepare() {
