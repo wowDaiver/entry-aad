@@ -8,6 +8,14 @@ QEMU avec les bibliothèques de la voiture).
 
 ## [Non publié] · PC et essai NAV sur HU 146
 
+- Essai combiné du 12 novembre : l'utilisateur confirme AA conservé en arrière-plan BMW et flèches présentes.
+  Le focus Media réel est 0x1daf. Le probe et la publication de 0x7ff1 passaient, mais aucun bouton au bon
+  emplacement n'a été confirmé. Le modèle fourni vient d'une autre voiture ; l'utilisateur confirme le slot
+  CarPlay sur son propre HU. Seul Android est disponible pendant cet essai.
+- À sa demande, suppression du chemin de création d'une tuile séparée (home_owned*) et de ses tests.
+  Le dispatcher natif reste pour une inspection CarPlay en lecture seule. Aucune activation de bouton n'est
+  proposée dans le kit v2 ; NAV, single-maneuver et correctif USB sont conservés.
+
 - Dossier combiné du 12 novembre : rassemble le correctif G01 single-maneuver de la branche kombi,
   NAV et le prototype d'accueil dans la même branche/source. Kit : mise à jour et sauvegarde du service
   AA par 13-service-install, retour au service flèches précédent par 14-service-restore, aucun fichier BMW remplacé.

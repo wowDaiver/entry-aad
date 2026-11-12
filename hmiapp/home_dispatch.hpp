@@ -5,10 +5,10 @@
 #define ENTRY_AAD_HMIAPP_HOME_DISPATCH_HPP
 namespace evo {
 namespace app {
-bool onOwnedNativeThread();
-bool nativeOwnedHomeUpdate(bool wanted, bool probing, bool connected);
-void nativeOwnedHomeClose();
-bool nativeOwnedHomeActive();
+bool onHomeNativeThread();
+bool nativeHomeUpdate(bool wanted, bool probing, bool connected);
+void nativeHomeClose();
+bool nativeHomeActive();
 }  // namespace app
 }  // namespace evo
 #endif

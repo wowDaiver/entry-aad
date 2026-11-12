@@ -76,9 +76,8 @@ bool HomeShortcutLease::attach(const HomeMenuApi& api) {
     if (!entry) {
         return false;
     }
-    if (*static_cast<void***>(entry) != api.table + 2 ||
-        api.focus(entry) != (api.expectedFocus ? api.expectedFocus : kFocus) || api.available(entry) != kAvailable ||
-        !api.text(entry) || !api.validLabel(api.text(entry))) {
+    if (*static_cast<void***>(entry) != api.table + 2 || api.focus(entry) != kFocus ||
+        api.available(entry) != kAvailable || !api.text(entry) || !api.validLabel(api.text(entry))) {
         api.release(entry);
         return false;
     }

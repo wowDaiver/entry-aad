@@ -103,14 +103,14 @@ bool prepare() {
     Module com = {0, false};
     dl_iterate_phdr(&inspectCom, &com);
     if (!com.matched) {
-        alog("[HomeOwned] refused: loaded libhmicom Build ID differs");
+        alog("[HomeSlot] refused: loaded libhmicom Build ID differs");
         return false;
     }
     // HmiMain3D exports canonical PLT addresses for these undefined functions. RTLD_DEFAULT can return
     // those stubs; resolve from the already-loaded defining library, as the native integration test does.
     void* handle = dlopen("libhmicom.so", RTLD_LAZY | RTLD_NOLOAD);
     if (!handle) {
-        alog("[HomeOwned] refused: loaded libhmicom handle unavailable");
+        alog("[HomeSlot] refused: loaded libhmicom handle unavailable");
         return false;
     }
     void* current = dlsym(handle, "_Z14getHmiProcUnitv");
@@ -118,7 +118,7 @@ bool prepare() {
     dlclose(handle);
     if (reinterpret_cast<uintptr_t>(current) != com.base + 0x157fd ||
         reinterpret_cast<uintptr_t>(setter) != com.base + 0x1ad77) {
-        alog("[HomeOwned] refused: libhmicom function addresses current=%p setter=%p base=%p", current, setter,
+        alog("[HomeSlot] refused: libhmicom function addresses current=%p setter=%p base=%p", current, setter,
              reinterpret_cast<void*>(com.base));
         return false;
     }
@@ -138,14 +138,14 @@ bool prepare() {
     void* connector = nullptr;
     memcpy(&connector, static_cast<unsigned char*>(g_ownerApp) + 0x68, sizeof(connector));
     if (!connector || *static_cast<void***>(connector) != connectorTable + 2) {
-        alog("[HomeOwned] refused: connector table differs (connector=%p table=%p)", connector,
+        alog("[HomeSlot] refused: connector table differs (connector=%p table=%p)", connector,
              connector ? *static_cast<void***>(connector) : nullptr);
         return false;
     }
     void* adapter = nullptr;
     memcpy(&adapter, static_cast<unsigned char*>(connector) + 4, sizeof(adapter));
     if (!adapter || *static_cast<void***>(adapter) != adapterTable + 2) {
-        alog("[HomeOwned] refused: adapter table differs (adapter=%p table=%p)", adapter,
+        alog("[HomeSlot] refused: adapter table differs (adapter=%p table=%p)", adapter,
              adapter ? *static_cast<void***>(adapter) : nullptr);
         return false;
     }
@@ -154,12 +154,12 @@ bool prepare() {
     // a different subobject at +0x54 and its optional proc-unit field is not this outgoing queue.
     void* messenger = static_cast<unsigned char*>(adapter) + 0x108;
     if (*static_cast<void***>(messenger) != messengerTable + 2) {
-        alog("[HomeOwned] refused: native messenger table differs");
+        alog("[HomeSlot] refused: native messenger table differs");
         return false;
     }
     memcpy(&g_procUnit, static_cast<unsigned char*>(messenger) + 0x10, sizeof(g_procUnit));
     if (!g_procUnit || *static_cast<void***>(g_procUnit) != procTable + 2) {
-        alog("[HomeOwned] refused: native AppProcUnit table differs (unit=%p)", g_procUnit);
+        alog("[HomeSlot] refused: native AppProcUnit table differs (unit=%p)", g_procUnit);
         g_procUnit = nullptr;
         return false;
     }
@@ -177,17 +177,17 @@ public:
     bool step() override {
         g_dirty = false;
         if (g_closed) {
-            nativeOwnedHomeClose();
-            g_published = nativeOwnedHomeActive();
-        } else if (onOwnedNativeThread()) {
+            nativeHomeClose();
+            g_published = nativeHomeActive();
+        } else if (onHomeNativeThread()) {
             const bool wanted = g_requested, connected = g_connected, probing = g_probe;
-            if (nativeOwnedHomeUpdate(wanted, probing, connected)) {
+            if (nativeHomeUpdate(wanted, probing, connected)) {
                 g_clicked = true;
                 wakeHomeShortcut();
             }
-            g_published = nativeOwnedHomeActive();
+            g_published = nativeHomeActive();
         } else {
-            alog("[HomeOwned] refused: coroutine executed in a different native proc unit");
+            alog("[HomeSlot] refused: coroutine executed in a different native proc unit");
         }
         g_queued = false;
         if (g_dirty.exchange(false)) {
@@ -206,7 +206,7 @@ void enqueue() {
     }
     if (!g_supported) {
         if (!g_refusal) {
-            alog("[HomeOwned] refused: native dispatcher/connector profile mismatch");
+            alog("[HomeSlot] refused: native dispatcher/connector profile mismatch");
             g_refusal = true;
         }
         return;
@@ -227,15 +227,15 @@ void enqueue() {
 }
 }  // namespace
 
-void setOwnedHomeApp(void* app) {
+void setHomeApp(void* app) {
     g_ownerApp = app;
     g_closed = false;
 }
-bool onOwnedNativeThread() {
+bool onHomeNativeThread() {
     return g_currentProcUnit && g_currentProcUnit() == g_procUnit;
 }
 
-bool pollOwnedHomeShortcut(bool connected) {
+bool pollDispatchedHomeShortcut(bool connected) {
     const bool wasRequested = g_requested, wasProbing = g_probe;
     g_requested = access(contract::kHomeShortcut, F_OK) == 0;
     g_probe = access(contract::kHomeShortcutProbe, F_OK) == 0;
@@ -246,7 +246,7 @@ bool pollOwnedHomeShortcut(bool connected) {
     return g_clicked.exchange(false);
 }
 
-void closeOwnedHomeShortcut() {
+void closeDispatchedHomeShortcut() {
     g_closed = true;
     g_requested = false;
     g_probe = false;

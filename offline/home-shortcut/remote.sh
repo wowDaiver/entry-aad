@@ -161,11 +161,12 @@ probe() {
     touch "$DATA/home-shortcut-probe"
     sleep 3
     [ -f "$DATA/app.log" ] || die 'NO_APP_LOG: plugin did not initialize; use 07-collect and 06-restore'
-    tail -n "+$((lines + 1))" "$DATA/app.log" | grep -E 'HomeOwned|HomeShortcut' >"$KIT/reports/probe.log" || :
+    tail -n "+$((lines + 1))" "$DATA/app.log" | grep -E 'HomeSlot|HomeShortcut' >"$KIT/reports/probe.log" || :
     cat "$KIT/reports/probe.log"
-    grep -q 'probe ready: state-1 provider and Media verified' "$KIT/reports/probe.log" ||
-        die 'PROBE_NOT_READY: open the iDrive home screen, repeat 03-diagnose once; otherwise use 05-disable/06-restore'
-    echo PROBE_READY_BUTTON_NOT_ENABLED
+    grep -q 'probe: native CarPlay' "$KIT/reports/probe.log" ||
+        die 'NATIVE_SLOT_PROBE_FAILED: see log; no menu change'
+    rm -f "$DATA/home-shortcut-probe"
+    echo NATIVE_SLOT_PROBE_COMPLETED_NO_MENU_CHANGE
 }
 
 if [ "$MODE" = collect ] || [ "$MODE" = disable ] || [ "$MODE" = nav-disable ] || [ "$MODE" = status ]; then
@@ -326,18 +327,8 @@ install|restore|restore-nav)
     ;;
 diagnose) probe;;
 enable)
-    connected
-    probe
-    lines=$(wc -l <"$DATA/app.log")
-    touch "$DATA/home-shortcut"
-    sleep 3
-    tail -n "+$((lines + 1))" "$DATA/app.log" | grep -E 'HomeOwned|HomeShortcut' >"$KIT/reports/enable.log" || :
-    cat "$KIT/reports/enable.log"
-    if ! grep -q 'active: owned Android Auto main-menu entry' "$KIT/reports/enable.log"; then
-        rm -f "$DATA/home-shortcut"
-        die 'ENABLE_FAILED_FLAG_REMOVED: see log above; use 05-disable/06-restore'
-    fi
-    echo HOME_SHORTCUT_ENABLED
+    rm -f "$DATA/home-shortcut" "$DATA/home-shortcut-probe"
+    die 'NATIVE_SLOT_ACTIVATION_NOT_IMPLEMENTED: separate-tile experiment removed; NAV and arrows preserved'
     ;;
 nav-enable)
     require_loaded

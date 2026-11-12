@@ -7,7 +7,6 @@
 #include <new>
 #include <string>
 
-#include "../hmiapp/home_owned.hpp"
 #include "../hmiapp/home_shortcut.hpp"
 #include "../hmiapp/projection_entry.hpp"
 
@@ -135,7 +134,7 @@ HomeMenuApi api(Entry& entry) {
     entry.vptr = table + 2;
     HomeMenuApi result = {table,         find,         release,     focus,         available,      text,
                           validLabel,    equalVariant, copyVariant, assignVariant, destroyVariant, makeString,
-                          destroyString, setSid,       setText,     setVariant,    execute,        0};
+                          destroyString, setSid,       setText,     setVariant,    execute};
     return result;
 }
 
@@ -352,118 +351,6 @@ void projectionActions() {
     }
 }
 
-Entry* ownedPublished = nullptr;
-int providerRefs = 0;
-bool refuseAdd = false, refuseRemove = false, missingAfterAdd = false;
-OwnedHomeSlot* reentrantOwned = nullptr;
-void* ownProvider() {
-    ++providerRefs;
-    return &providerRefs;
-}
-void ownReleaseProvider(void*) {
-    --providerRefs;
-}
-void* ownCreate() {
-    return current;
-}
-void* ownFind(void*, unsigned wanted) {
-    if (ownedPublished && ownedPublished->focus == wanted) {
-        ++ownedPublished->refs;
-        return ownedPublished;
-    }
-    return nullptr;
-}
-bool ownAdd(void*, void* entry) {
-    if (!missingAfterAdd) {
-        ownedPublished = static_cast<Entry*>(entry);
-        ++ownedPublished->refs;
-    }
-    if (reentrantOwned) {
-        reentrantOwned->deactivate();
-    }
-    return !refuseAdd;
-}
-bool ownRemove(void*, void*) {
-    if (refuseRemove) {
-        return false;
-    }
-    --ownedPublished->refs;
-    ownedPublished = nullptr;
-    return true;
-}
-OwnedHomeApi ownedApi(Entry& e) {
-    e.focus = 0x7ff1;
-    OwnedHomeApi result = {api(e), ownProvider, ownReleaseProvider, ownCreate, ownFind, ownAdd, ownRemove};
-    result.menu.expectedFocus = e.focus;
-    ownedPublished = nullptr;
-    refuseAdd = refuseRemove = missingAfterAdd = false;
-    return result;
-}
-void ownedLifecycle() {
-    {
-        Entry e;
-        OwnedHomeApi native = ownedApi(e);
-        OwnedHomeSlot slot;
-        CHECK(slot.activate(native) && slot.active() && ownedPublished == &e && e.refs == 3);
-        CHECK(providerRefs == 1 && e.label.text == "Android Auto");
-        click(e);
-        CHECK(slot.takeClick() && !slot.takeClick());
-        CHECK(slot.deactivate() && !slot.active() && ownedPublished == nullptr && e.refs == 0);
-        CHECK(e.vptr == table + 2 && providerRefs == 0);
-    }
-    {
-        Entry e;
-        OwnedHomeApi native = ownedApi(e);
-        OwnedHomeSlot slot;
-        CHECK(slot.activate(native));
-        refuseRemove = true;
-        CHECK(!slot.deactivate() && slot.active() && e.refs == 3 && providerRefs == 1);
-        refuseRemove = false;
-        CHECK(slot.deactivate() && e.refs == 0 && providerRefs == 0);
-    }
-    {
-        Entry e;
-        OwnedHomeApi native = ownedApi(e);
-        OwnedHomeSlot slot;
-        refuseAdd = true;
-        CHECK(!slot.activate(native) && !slot.active() && !ownedPublished && e.refs == 0 && providerRefs == 0);
-    }
-    {
-        Entry e;
-        OwnedHomeApi native = ownedApi(e);
-        OwnedHomeSlot slot;
-        missingAfterAdd = true;
-        CHECK(!slot.activate(native) && !slot.active() && e.refs == 0 && providerRefs == 0);
-    }
-    {
-        Entry e, foreign;
-        OwnedHomeApi native = ownedApi(e);
-        OwnedHomeSlot slot;
-        foreign.focus = 0x7ff1;
-        ownedPublished = &foreign;
-        CHECK(!slot.activate(native) && foreign.refs == 1 && e.refs == 1 && providerRefs == 0);
-        ownedPublished = nullptr;
-    }
-    {
-        Entry e, foreign;
-        OwnedHomeApi native = ownedApi(e);
-        OwnedHomeSlot slot;
-        CHECK(slot.activate(native));
-        foreign.focus = 0x7ff1;
-        --e.refs;
-        ownedPublished = &foreign;
-        CHECK(slot.deactivate() && foreign.refs == 1 && ownedPublished == &foreign && e.refs == 0 && providerRefs == 0);
-        ownedPublished = nullptr;
-    }
-    {
-        Entry e;
-        OwnedHomeApi native = ownedApi(e);
-        OwnedHomeSlot slot;
-        reentrantOwned = &slot;
-        CHECK(!slot.activate(native) && !slot.active() && !ownedPublished && e.refs == 0 && providerRefs == 0);
-        reentrantOwned = nullptr;
-    }
-}
 }  // namespace
 
 int main() {
@@ -476,7 +363,6 @@ int main() {
     projectionActions();
     CHECK(copies == destroys);
     CHECK(finds >= releases && releases > 0);
-    ownedLifecycle();
     CHECK(copies == destroys);
     if (!failures) {
         puts("PASS home shortcut: guarded lease, native labels, queued clicks, restoration, threads and entry actions");

@@ -86,7 +86,7 @@ aa-supervisor: $(SUPERVISOR_OBJ)
 # position independent and hidden: HmiMain3D only looks up pluginAppInfo, the one symbol the library exports.
 HMI_SRC = hmiapp/entry_aa_app.cpp hmiapp/bmw_framework.cpp hmiapp/app_log.cpp hmiapp/app_guards.cpp \
           hmiapp/service_link.cpp hmiapp/car_signals.cpp hmiapp/hold_machine.cpp \
-          hmiapp/home_shortcut.cpp hmiapp/home_shortcut_native.cpp hmiapp/home_owned.cpp hmiapp/home_owned_native.cpp hmiapp/home_dispatch.cpp hmiapp/nav_shortcut.cpp
+          hmiapp/home_shortcut.cpp hmiapp/home_shortcut_native.cpp hmiapp/home_dispatch.cpp hmiapp/nav_shortcut.cpp
 HMI_OBJ = $(HMI_SRC:.cpp=.o)
 HMI_LIBDIRS = -L$(SYSROOT)/opt/hmi/lib -Wl,-rpath-link,$(SYSROOT)/opt/hmi/lib
 hmiapp: hmiapp/libEntryAad.so
@@ -146,7 +146,7 @@ tests/evo-check-host:
 
 test-host: test-parsers test-spp-host test-kombi-host test-gps-host test-capture-host test-usb-host \
            tests/evo-check-host
-	$(HOST_CXX) $(HOST_FLAGS) tests/test_home_shortcut.cpp hmiapp/home_shortcut.cpp hmiapp/home_owned.cpp -o tests/test-home-shortcut
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_home_shortcut.cpp hmiapp/home_shortcut.cpp -o tests/test-home-shortcut
 	./tests/test-home-shortcut
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_nav_shortcut.cpp hmiapp/nav_shortcut.cpp -ldl -o tests/test-nav-shortcut
 	./tests/test-nav-shortcut

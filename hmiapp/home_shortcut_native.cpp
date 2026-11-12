@@ -7,6 +7,7 @@
 
 #include "../platform/service_contract.hpp"
 #include "app_log.hpp"
+#include "home_dispatch.hpp"
 #include "home_shortcut.hpp"
 
 #if defined(__linux__) && defined(__arm__)
@@ -18,9 +19,8 @@ namespace evo {
 namespace app {
 namespace {
 
-HomeShortcutLease g_home;
 HomeMenuApi g_api = {};
-bool g_checked = false, g_supported = false, g_blocked = false;
+bool g_checked = false, g_supported = false;
 int g_reported = -1;
 
 #if defined(__linux__) && defined(__arm__)
@@ -203,19 +203,6 @@ bool resolveHomeMenu146(HomeMenuApi* api) {
     return g_supported;
 }
 
-void* homeRegistry146() {
-#if defined(__linux__) && defined(__arm__)
-    void* holder = g_registry ? g_registry() : nullptr;
-    void* registry = nullptr;
-    if (holder) {
-        memcpy(&registry, static_cast<unsigned char*>(holder) + 8, sizeof(registry));
-    }
-    return registry;
-#else
-    return nullptr;
-#endif
-}
-
 void* homeSymbol146(const char* name, uintptr_t address) {
 #if defined(__linux__) && defined(__arm__)
     MainModule main = {0, false};
@@ -232,80 +219,63 @@ bool pinHomeShortcutCode() {
     return pinPlugin();
 }
 
-bool pollLegacyHomeShortcut(bool connected) {
-    const bool enabled = connected && access(contract::kHomeShortcut, F_OK) == 0;
-    const bool probe = access(contract::kHomeShortcutProbe, F_OK) == 0;
-    if (!enabled) {
-        if (g_home.active()) {
-            g_home.detach();
-            report(0, "disabled: native shortcut restored");
-        }
-        g_blocked = false;
-        if (!probe) {
-            g_reported = -1;
-            return false;
-        }
-    }
-    if (!g_checked) {
-        g_supported = resolveNative();
-        g_checked = true;
-    }
-    if (!g_supported) {
-        report(1, "refused: loaded HMI Build ID or named APIs do not match the 146 prototype");
+// Inspection only until the native left-hand CarPlay slot has been captured on this HU.
+// This path cannot construct, insert or relabel any menu entry.
+bool nativeHomeUpdate(bool wanted, bool probing, bool connected) {
+    (void)connected;
+    if (!onHomeNativeThread()) {
+        report(0, "refused: not on the verified native HMI proc unit");
         return false;
     }
-    if (!enabled) {
-        void* entry = g_api.find();
-        if (!entry) {
-            report(2, "probe: focus 0x2535 not built yet (no menu change)");
+    if (!probing) {
+        if (wanted) {
+            report(6, "activation unavailable: separate-tile experiment removed; native slot inspection only");
         } else {
-            const bool expected = *static_cast<void***>(entry) == g_api.table + 2 &&
-                                  g_api.focus(entry) == HomeShortcutLease::kFocus &&
-                                  g_api.table[4] == reinterpret_cast<void*>(g_api.execute) &&
-                                  g_api.table[17] == reinterpret_cast<void*>(g_api.setSid) &&
-                                  g_api.table[18] == reinterpret_cast<void*>(g_api.setText) &&
-                                  g_api.table[19] == reinterpret_cast<void*>(g_api.setVariant);
-            const int available = expected ? g_api.available(entry) : -1;
-            if (expected && available == HomeShortcutLease::kAvailable && g_api.validLabel(g_api.text(entry))) {
-                report(3, "probe: native CarPlay home entry found, type and slots match, available (no menu change)");
-            } else {
-                report(4, "probe: entry type or availability differs; shortcut would be left untouched");
-            }
-            g_api.release(entry);
+            g_reported = -1;
         }
         return false;
     }
-    if (g_blocked) {
+    HomeMenuApi api;
+    if (!resolveHomeMenu146(&api)) {
+        report(1, "refused: loaded HMI Build ID or named APIs do not match 146");
         return false;
     }
-    if (!g_home.active() && !pinPlugin()) {
-        g_blocked = true;
-        report(8, "refused: could not keep native callback code resident");
+    void* entry = api.find();
+    if (!entry) {
+        report(2, "probe: native CarPlay focus 0x2535 absent in this HMI context; no menu change");
         return false;
     }
-    if (!g_home.active() && !g_home.attach(g_api)) {
-        report(5, "waiting: home entry missing, hidden or different; no menu change");
-        return false;
+    const bool expected =
+        *static_cast<void***>(entry) == api.table + 2 && api.focus(entry) == HomeShortcutLease::kFocus &&
+        api.table[4] == reinterpret_cast<void*>(api.execute) && api.table[17] == reinterpret_cast<void*>(api.setSid) &&
+        api.table[18] == reinterpret_cast<void*>(api.setText) &&
+        api.table[19] == reinterpret_cast<void*>(api.setVariant);
+    if (expected) {
+        const int available = api.available(entry);
+        if (g_reported != 3) {
+            alog("[HomeShortcut] probe: native CarPlay slot found, type/slots match, availability=%d; no menu change",
+                 available);
+            g_reported = 3;
+        }
+    } else {
+        report(4, "probe: native CarPlay entry profile differs; no menu change");
     }
-    if (!g_home.update("Android Auto")) {
-        g_home.detach();
-        g_blocked = true;
-        report(6, "native entry/thread changed: restored and blocked until home-shortcut is removed");
-        return false;
-    }
-    report(7, "experimental shortcut active: native CarPlay home slot leased to Android Auto");
-    return g_home.takeClick();
+    api.release(entry);
+    return false;
+}
+
+void nativeHomeClose() {}
+bool nativeHomeActive() {
+    return false;
 }
 
 void closeHomeShortcut() {
     setHomeShortcutWake(nullptr);
-    closeOwnedHomeShortcut();
-    g_home.detach();
-    g_blocked = false;
+    closeDispatchedHomeShortcut();
 }
 
 bool pollHomeShortcut(bool connected) {
-    return pollOwnedHomeShortcut(connected);
+    return pollDispatchedHomeShortcut(connected);
 }
 
 }  // namespace app

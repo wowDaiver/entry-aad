@@ -24,7 +24,7 @@ FILES = ["opt/aa/entry-aad", "opt/aa/aa-supervisor"] + [
         "EntryAad_ALL_Texts.zip",
     ]
 ]
-ID = "entry-aad-combined-20261112-v1"
+ID = "entry-aad-combined-20261112-v2"
 
 
 def sha(path):
@@ -93,7 +93,7 @@ def build_012(build):
 
 
 def main():
-    build = ROOT / "artifacts/combined-20261112-build-v1"
+    build = ROOT / "artifacts/combined-20261112-build-v2"
     require(not build.exists(), "Build directory already exists; preserve its evidence or use a new clean worktree")
     build.mkdir(parents=True)
     new = archive_files(
@@ -131,7 +131,7 @@ def main():
     (kit / "payload/original-0.12.so").write_bytes(new[PLUGIN])
     # Exact v4 candidate already installed during the main-menu trial; rollback remains the tested v3.
     (kit / "allowed/upstream-0.12.upgrade").write_text(
-        "e9b4786fc16f27d1f971e1e4d3d248adfbdd2ca92380db63b87c1961109a653d\n"
+        "6156b4d3bd87dd6465193d59fe3d64b531e1f248f8b5adb49a7e6ff2829f1802\n"
     )
     # Exact already-tested single-maneuver service; only accept its hash, never ship or replace it.
     (kit / "allowed/upstream-0.12.service").write_text(

@@ -1,7 +1,8 @@
 # Accès direct à Android Auto depuis l'accueil
 
 Étude du 10 novembre et prototype du 11 novembre 2026, branche `feat/idrive-home-shortcut`.
-**NAV essayée sur HU 146 le 12 novembre 2026. Le prototype d’accueil ne trouve pas son entrée native ; il reste désactivé.**
+**NAV, flèches et maintien USB en arrière-plan confirmés le 12 novembre 2026.
+Le bouton dans le slot natif CarPlay n'est pas réalisé. Le chemin de tuile séparée a été supprimé.**
 
 Le kit autonome pour la base officielle **0.12.0-rc.2** est décrit pas à pas dans
 [README russe hors ligne](../offline/home-shortcut/README-RU.txt). Il inclut sauvegarde Mac/HU,
@@ -316,3 +317,27 @@ Le probe v5 atteint le proc unit et le provider, puis refuse l'identité/layout 
 publication. v6 utilise le lookup natif par état cible et journalise les métadonnées exactes.
 L'affichage d'un bouton n'est pas encore confirmé. La procédure russe donne le dossier combiné,
 les deux sauvegardes et les retours séparés service/plugin.
+
+
+## Correction de cible et nettoyage (12 novembre 2026)
+
+L'utilisateur veut le slot natif CarPlay à gauche avant les tuiles, comme l'exemple,
+et demande explicitement de supprimer la tentative de tuile indépendante. L'exemple
+photo vient d'une autre voiture ; il confirme ensuite que CarPlay apparaît aussi dans
+ce même emplacement sur son HU. Aucun iPhone n'est disponible pour cet essai.
+
+Le binaire v6 a pu publier sa propre entrée 0x7ff1 et la retirer, mais l'utilisateur
+n'a pas confirmé sa présence au bon endroit. Les deux flags home ont été retirés ;
+NAV et kombi-single-maneuver restent actifs, AA reste connecté. L'inspection limitée
+du provider state 1 après retrait relève six entrées natives, toutes de type de base,
+sans objet CHmiCarPlayMainMenuEntry. Le receiver natif de son delegate est bien un
+CHmiActivityMainMenu, dont les wrappers StartmenuPlus normal/preview sont nuls dans
+ce contexte. Cette observation ne prouve pas l'absence du slot dans le contexte actif.
+
+Le code home_owned.cpp/.hpp/home_owned_native.cpp et ses tests sont supprimés.
+La coroutine vérifiée est conservée uniquement pour inspecter une entrée CarPlay
+existante ; elle ne crée ni entrée ni objet UI et ne modifie pas le menu. Le kit v2
+refuse 04-enable. Le service reste identique au v1 confirmé en voiture : NAV,
+single-maneuver et maintien USB background sont préservés. L'implémentation du slot
+reste à faire après identification du composant CarPlay actif ; aucune réussite de
+la boutonnerie n'est revendiquée.
