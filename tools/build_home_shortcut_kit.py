@@ -24,7 +24,7 @@ FILES = ["opt/aa/entry-aad", "opt/aa/aa-supervisor"] + [
         "EntryAad_ALL_Texts.zip",
     ]
 ]
-ID = "entry-aad-shortcuts-0.12-offline-v4"
+ID = "entry-aad-shortcuts-0.12-offline-v5"
 
 
 def sha(path):
@@ -96,7 +96,7 @@ def build_012(build):
 
 
 def main():
-    build = ROOT / "artifacts/shortcuts-012-offline-build-v4"
+    build = ROOT / "artifacts/shortcuts-012-offline-build-v5"
     require(not build.exists(), "Build directory already exists; preserve its evidence or use a new clean worktree")
     build.mkdir(parents=True)
     new = archive_files(
@@ -123,6 +123,10 @@ def main():
     require(sha(worker) == sha(previous_worker), "NAV worker changed; preserve the tested vehicle binary")
     (kit / "allowed/upstream-0.12.previous").write_text(sha(previous) + "\n")
     (kit / "payload/original-0.12.so").write_bytes(new[PLUGIN])
+    # Exact v4 candidate already installed during the main-menu trial; rollback remains the tested v3.
+    (kit / "allowed/upstream-0.12.upgrade").write_text(
+        "cb29615ac2b07fee11c8bc90347b3d0ecaf59f6ba538eac4acf60617a0e6efad\n"
+    )
     # Exact already-tested single-maneuver service; only accept its hash, never ship or replace it.
     (kit / "allowed/upstream-0.12.service").write_text(
         "664168fb998bdd7ed34a31a92f5e57467acb17abf5a019ff9ba7da333b5232bf\n"

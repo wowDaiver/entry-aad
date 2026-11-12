@@ -61,6 +61,9 @@ profile() {
             elif [ "/$relative" = "$PLUGIN" ] && regular "$KIT/allowed/$name.previous" &&
                 [ "$actual" = "$(cat "$KIT/allowed/$name.previous")" ]; then
                 :
+            elif [ "/$relative" = "$PLUGIN" ] && regular "$KIT/allowed/$name.upgrade" &&
+                [ "$actual" = "$(cat "$KIT/allowed/$name.upgrade")" ]; then
+                :
             elif [ "/$relative" = /opt/aa/entry-aad ] && regular "$KIT/allowed/$name.service" &&
                 [ "$actual" = "$(cat "$KIT/allowed/$name.service")" ]; then
                 :

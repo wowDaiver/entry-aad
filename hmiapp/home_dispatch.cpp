@@ -104,12 +104,23 @@ bool prepare() {
     Module com = {0, false};
     dl_iterate_phdr(&inspectCom, &com);
     if (!com.matched) {
+        alog("[HomeOwned] refused: loaded libhmicom Build ID differs");
         return false;
     }
-    void* current = dlsym(RTLD_DEFAULT, "_Z14getHmiProcUnitv");
-    void* setter = dlsym(RTLD_DEFAULT, "_ZN25CHmiCoroutineExecuteEvent12setCoroutineESt10shared_ptrI13IHmiCoroutineE");
+    // HmiMain3D exports canonical PLT addresses for these undefined functions. RTLD_DEFAULT can return
+    // those stubs; resolve from the already-loaded defining library, as the native integration test does.
+    void* handle = dlopen("libhmicom.so", RTLD_LAZY | RTLD_NOLOAD);
+    if (!handle) {
+        alog("[HomeOwned] refused: loaded libhmicom handle unavailable");
+        return false;
+    }
+    void* current = dlsym(handle, "_Z14getHmiProcUnitv");
+    void* setter = dlsym(handle, "_ZN25CHmiCoroutineExecuteEvent12setCoroutineESt10shared_ptrI13IHmiCoroutineE");
+    dlclose(handle);
     if (reinterpret_cast<uintptr_t>(current) != com.base + 0x157fd ||
         reinterpret_cast<uintptr_t>(setter) != com.base + 0x1ad77) {
+        alog("[HomeOwned] refused: libhmicom function addresses current=%p setter=%p base=%p", current, setter,
+             reinterpret_cast<void*>(com.base));
         return false;
     }
     g_currentProcUnit = reinterpret_cast<void* (*)()>(current);
@@ -127,11 +138,15 @@ bool prepare() {
     void* connector = nullptr;
     memcpy(&connector, static_cast<unsigned char*>(g_ownerApp) + 0x68, sizeof(connector));
     if (!connector || *static_cast<void***>(connector) != connectorTable + 2) {
+        alog("[HomeOwned] refused: connector table differs (connector=%p table=%p)", connector,
+             connector ? *static_cast<void***>(connector) : nullptr);
         return false;
     }
     void* adapter = nullptr;
     memcpy(&adapter, static_cast<unsigned char*>(connector) + 4, sizeof(adapter));
     if (!adapter || *static_cast<void***>(adapter) != adapterTable + 2) {
+        alog("[HomeOwned] refused: adapter table differs (adapter=%p table=%p)", adapter,
+             adapter ? *static_cast<void***>(adapter) : nullptr);
         return false;
     }
     g_procUnit = g_getProcUnit(adapter);

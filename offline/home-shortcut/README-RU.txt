@@ -1,10 +1,10 @@
-ANDROID AUTO 0.12 — СВОЙ ЯРЛЫК ГЛАВНОГО МЕНЮ, v4
+ANDROID AUTO 0.12 — СВОЙ ЯРЛЫК ГЛАВНОГО МЕНЮ, v5
 Все команды вводятся в Terminal НА MAC. Интернет не нужен.
 
 ПАПКА НА ЭТОМ НОУТБУКЕ
-/Users/a.perkhunov/bmw/entrynav2-wireless-aa/development/entry-aad-home-shortcut/artifacts/entry-aad-shortcuts-0.12-offline-v4
+/Users/a.perkhunov/bmw/entrynav2-wireless-aa/development/entry-aad-home-shortcut/artifacts/entry-aad-shortcuts-0.12-offline-v5
 
-cd /Users/a.perkhunov/bmw/entrynav2-wireless-aa/development/entry-aad-home-shortcut/artifacts/entry-aad-shortcuts-0.12-offline-v4
+cd /Users/a.perkhunov/bmw/entrynav2-wireless-aa/development/entry-aad-home-shortcut/artifacts/entry-aad-shortcuts-0.12-offline-v5
 
 КРАТКИЙ ПОРЯДОК
 00-local-check → остановить AA в меню → 01-check → 02-install → дождаться
@@ -14,9 +14,13 @@ PLUGIN_AND_NAV_READER_VERIFIED_ROOT_RO_FULL_HU_REBOOT_REQUIRED и exit=0 →
 10-status → 07-collect. При любом STOP не продолжать следующий шаг.
 Все скрипты запускаются как sh ./ИМЯ.sh, не внутри SSH-консоли.
 
-ЧЕМ v4 ОТЛИЧАЕТСЯ
+В v4 HMI обнаружил несовпадение диспетчера до изменения меню. v5 ищет функции
+через дескриптор загруженной libhmicom: RTLD_DEFAULT может возвращать PLT HMI.
+Проверка Build ID и точных адресов библиотеки сохранена.
+
+ЧЕМ v5 ОТЛИЧАЕТСЯ
 В v3 NAV проверен на машине, но отсутствующий CarPlay focus 0x2535 не дал ярлык.
-v4 создаёт СОБСТВЕННЫЙ CHmiMainMenuEntry с focus 0x7ff1 в провайдере главного
+v5 создаёт СОБСТВЕННЫЙ CHmiMainMenuEntry с focus 0x7ff1 в провайдере главного
 меню state 1. Штатные пункты и кодировки не изменяются. Положение/отображение
 собственного пункта ещё нужно проверить на ГУ.
 
@@ -42,7 +46,7 @@ sh ./00-local-check.sh
 В меню AA нажать Stop, подождать 10 секунд. Машина стоит, питание ГУ сохраняется.
 sh ./01-check.sh
   Ожидаются PROFILE=upstream-0.12, CANDIDATE=0.12 и CHECK_READY_FOR_INSTALL.
-  Принимаются только известная официальная 0.12, проверенный v3 и кандидат v4.
+  Принимаются только известная официальная 0.12, проверенный v3 и кандидат v5.
 sh ./02-install.sh
   Дождаться MAC_BACKUP_VERIFIED, итогового read-only подтверждения и exit=0.
   Сохраняются исходный 0.12 и уже имеющаяся копия на ГУ в
