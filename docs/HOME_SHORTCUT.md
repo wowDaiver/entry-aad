@@ -49,7 +49,11 @@ et CE8 ont été observés. Le worker reçoit aussi les appuis depuis la source 
 Le service reste exactement 2ee9ff034217dc1750e6faa6329653dbd9cb0e5e60fdd8a00aed15fc7c6161bb.
 Plugin : a84229a967b850b6bce4f38b9d813640c5c9f93316923801aad2b4599772257e.
 Worker : 79385a845e9356a41dfc45d8cf90d8e1e1d344d87ba8b504e00fc5d95c0cee1a.
-Les ressources stock affichent encore « n.t.a. (ASIA) » et l’icône CarLife ; personnalisation non appliquée.
+Personnalisation locale appliquée ensuite à la demande de l’utilisateur : 504 lignes CarLife dans 28 langues
+de bmw/db/text.db et quatre PNG, mêmes dimensions. Libellé Android Auto et icônes visuellement confirmés
+après nouveau boot. Aucun nouveau backup : les copies existantes ont servi de référence ; hard links
+sur root pour retenir les inodes mappés. Programme et fichiers BMW dérivés restent hors git, dans le dossier
+local artifacts/entry-aad-carlife-look-20261112-v1 (scripts check/apply/restore). Le kit fonctionnel v4 reste séparé.
 
 ## Essai sur le HU 146 — 12 novembre 2026
 

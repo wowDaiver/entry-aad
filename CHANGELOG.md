@@ -18,7 +18,8 @@ QEMU avec les bibliothèques de la voiture).
   qui partage Open AA et ses gardes (session connectée, Stop, appel, marche arrière). Refus si le slot est occupé.
   Kit v3 en dossier, contrôle ABI vMOST avant activation, restauration du plugin ET du worker NAV v3 testés.
   Essai EntryNav2 146 confirmé : bouton natif au bon emplacement, appui, disparition à Stop, retour après
-  reconnexion et NAV fonctionnels. Nom « n.t.a. (ASIA) » et icône CarLife encore stock.
+  reconnexion et NAV fonctionnels. Habillage local Android Auto ensuite appliqué (text.db BMW et quatre PNG) et confirmé visuellement ;
+  option séparée du kit v4, copies existantes utilisées, aucun fichier BMW inclus dans git.
 - Essai combiné du 12 novembre : l'utilisateur confirme AA conservé en arrière-plan BMW et flèches présentes.
   Le focus Media réel est 0x1daf. Le probe et la publication de 0x7ff1 passaient, mais aucun bouton au bon
   emplacement n'a été confirmé. Le modèle fourni vient d'une autre voiture ; l'utilisateur confirme le slot
