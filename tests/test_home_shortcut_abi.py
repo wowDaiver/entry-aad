@@ -72,7 +72,7 @@ def main():
     require(table[0] == 0 and table[1] == rtti and table[62:64] == (0xFFFFFFF8, rtti), "vtable headers differ")
     owned = (ROOT / "hmiapp/home_owned_native.cpp").read_text()
     own_profile = re.findall(r'OWN_RESOLVE\([^;]*?"([^"]+)"\s*,\s*(0x[0-9a-f]+)\s*\)', owned)
-    require(len(own_profile) == 15, "owned-entry API profile incomplete")
+    require(len(own_profile) == 16, "owned-entry API profile incomplete")
     for name, address in own_profile:
         require(name in symbols and symbols[name][0] == int(address, 16), "owned symbol mismatch: " + name)
     va, size = symbols["_ZTV17CHmiMainMenuEntry"]
@@ -90,7 +90,7 @@ def main():
         require(name in symbols and symbols[name][0] == int(address, 16), "dispatcher symbol mismatch: " + name)
     print("PASS 6 native dispatcher symbols including messenger and AppProcUnit vtables")
     print("PASS 146 Build ID, 19 named APIs, 66-word vtable and four replaced slots (static only)")
-    print("PASS 15 owned-entry APIs, native main-menu vtable and provider get slot")
+    print("PASS 16 owned-entry APIs, native main-menu vtable and provider get slot")
 
 
 if __name__ == "__main__":

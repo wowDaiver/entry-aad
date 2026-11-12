@@ -25,11 +25,12 @@ constexpr char kHomeShortcutProbe[] = "/var/local/data/AA/home-shortcut-probe"; 
 constexpr char kNavShortcut[] = "/var/local/data/AA/nav-shortcut";               // opt-in: NAV returns to connected AA
 constexpr char kNavShortcutWorker[] = "/opt/hmi/data/ro/Plugins/EntryAad/nav-shortcut";
 constexpr char kNavShortcutLog[] = "/tmp/entry-aad-nav.log";
-constexpr char kMaintenance[] = "/var/local/data/AA/maintenance";     // present: the app and the service keep logs
-constexpr char kKombiOff[] = "/var/local/data/AA/kombi-off";          // present: nothing is sent to the cluster
-constexpr char kKombiShown[] = "/var/local/data/AA/kombi-nav.shown";  // an arrow may still be on the cluster
-constexpr char kPhoneGps[] = "/var/local/data/AA/gps-telephone";      // present: the phone keeps its own GPS
-constexpr char kVehicle[] = "/var/local/data/AA/vehicle";             // model=... and year=... told to the phone
+constexpr char kMaintenance[] = "/var/local/data/AA/maintenance";  // present: the app and the service keep logs
+constexpr char kKombiOff[] = "/var/local/data/AA/kombi-off";       // present: nothing is sent to the cluster
+constexpr char kKombiSingle[] = "/var/local/data/AA/kombi-single-maneuver";  // G01: only the next maneuver's graph
+constexpr char kKombiShown[] = "/var/local/data/AA/kombi-nav.shown";         // an arrow may still be on the cluster
+constexpr char kPhoneGps[] = "/var/local/data/AA/gps-telephone";             // present: the phone keeps its own GPS
+constexpr char kVehicle[] = "/var/local/data/AA/vehicle";                    // model=... and year=... told to the phone
 // Present: Android Auto over a USB cable instead of wireless. Empty, or the one USB port to use ("1-1").
 constexpr char kUsb[] = "/var/local/data/AA/usb";
 constexpr char kAppLog[] = "/var/local/data/AA/app.log";

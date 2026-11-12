@@ -68,6 +68,23 @@ def fixture(root, prefix=None):
     source = source.replace('"$KIT/firmware.sha256" /', '"$KIT/firmware.sha256" "' + prefix + '"')
     # KIT is physically beneath the fixture's RAM path. No production checks are skipped.
     (kit / "remote.sh").write_text(source)
+    (root / "var/local/data/AA/updates").mkdir()
+    candidate = kit / "payload/entry-aad"
+    candidate.write_bytes(b"combined-service")
+    (kit / "allowed/upstream-0.12.service-candidate").write_text(sha(candidate) + "\n")
+    service_script = (ROOT / "offline/home-shortcut/service-remote.sh").read_text()
+    service_script = service_script.replace(
+        "OLD=664168fb998bdd7ed34a31a92f5e57467acb17abf5a019ff9ba7da333b5232bf",
+        "OLD=" + sha(root / "opt/aa/entry-aad"),
+    )
+    for path in ["/opt/", "/var/local/", "/proc/", "/lib/ld-linux-armhf.so.3"]:
+        service_script = service_script.replace(path, prefix + path)
+    service_script = service_script.replace("/tmp/entry-", prefix + "/tmp/entry-")
+    service_script = service_script.replace(
+        "LD_TRACE_LOADED_OBJECTS=1 LD_WARN=yes LD_BIND_NOW=yes", "SHORTCUT_MOCK_LOADER=1"
+    )
+    (kit / "service-remote.sh").write_text(service_script)
+
     mock = """#!/bin/sh
 set -eu
 ROOT=PREFIX
@@ -205,6 +222,19 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.run_step("install"), 0, self.output)
         self.assertEqual(plugin.read_bytes(), b"prototype-plugin")
         self.assertTrue((self.root / "var/local/data/AA/nav-shortcut").is_file())
+
+    def test_combined_service_install_and_restore(self):
+        old = (self.root / "opt/aa/entry-aad").read_bytes()
+        self.assertEqual(self.run_step("service-prepare"), 0, self.output)
+        self.assertEqual(self.run_step("service-install"), 0, self.output)
+        self.assertEqual((self.root / "opt/aa/entry-aad").read_bytes(), b"combined-service")
+        self.assertTrue((self.root / "var/local/data/AA/kombi-single-maneuver").is_file())
+        self.assertIn("ext4 ro,", (self.root / "proc/mounts").read_text())
+        self.assertEqual(self.run_step("service-install"), 0, self.output)
+        self.assertIn("SERVICE_VERIFIED_ROOT_RO_NO_HU_REBOOT_REQUIRED", self.output)
+        self.assertEqual(self.run_step("service-restore"), 0, self.output)
+        self.assertEqual((self.root / "opt/aa/entry-aad").read_bytes(), old)
+        self.assertIn("ext4 ro,", (self.root / "proc/mounts").read_text())
 
     def test_bad_payload_refused(self):
         (self.kit / "payload/0.12.so").write_bytes(b"bad-payload")

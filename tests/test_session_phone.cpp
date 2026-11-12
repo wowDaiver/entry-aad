@@ -506,13 +506,14 @@ private:
 struct Link {
     aa::AASession session;
     int phoneFd;
-    explicit Link(bool touch = true) : phoneFd(-1) {
+    explicit Link(bool touch = true, bool usb = false) : phoneFd(-1) {
         int fds[2];
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
             fprintf(stderr, "FAIL socketpair\n");
             exit(1);
         }
         watch(session, touch);
+        session.setUsbTransport(usb);
         phoneFd = fds[1];
         if (!session.start(fds[0])) {
             fprintf(stderr, "FAIL session start\n");
@@ -1015,7 +1016,55 @@ bool readLines(const char* path, std::vector<std::string>& lines) {
 
 }  // namespace
 
+// This targeted regression leaves the frozen golden unchanged and takes about 12 seconds.
+int usbBackgroundRegression() {
+    SSL_library_init();
+    SSL_load_error_strings();
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGALRM, timedOut);
+    alarm(25);
+    std::vector<std::string> log;
+    for (unsigned scenario = 0; scenario != 2; ++scenario) {
+        Link link(true, true);
+        Phone phone(link.phoneFd, log);
+        phone.handshake();
+        phone.send(6, kSealed, bytes({0x80, 0x00, 0x08, 0x03}));
+        phone.settle();
+        link.session.postVideoFocus(false);
+        phone.settle();
+        for (unsigned i = 0; i != 60; ++i) {
+            usleep(100000);
+            if (!link.session.isActive()) {
+                fprintf(stderr, "FAIL background USB disconnected after MENU\n");
+                return 1;
+            }
+        }
+        if (scenario == 0) {
+            // NAV can restore focus after more than the former silence deadline, then normal traffic resumes.
+            link.session.postVideoFocus(true);
+            usleep(300000);
+            if (!link.session.isActive()) {
+                return 1;
+            }
+            phone.settle();
+        } else {
+            // A real unplug/closed bridge is still detected even with native iDrive on screen.
+            shutdown(link.phoneFd, SHUT_WR);
+            if (!waitEnded(link.session)) {
+                fprintf(stderr, "FAIL USB EOF ignored in background\n");
+                return 1;
+            }
+        }
+    }
+    alarm(0);
+    puts("PASS USB background: survives 6 s idle, NAV focus resumes, USB EOF still ends session");
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && !strcmp(argv[1], "--usb-background")) {
+        return usbBackgroundRegression();
+    }
     const bool writing = argc == 3 && !strcmp(argv[1], "--write");
     const char* golden = writing ? argv[2] : (argc == 2 ? argv[1] : "tests/fixtures/session_phone.golden");
     signal(SIGPIPE, SIG_IGN);

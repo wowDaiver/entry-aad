@@ -67,6 +67,9 @@ profile() {
             elif [ "/$relative" = /opt/aa/entry-aad ] && regular "$KIT/allowed/$name.service" &&
                 [ "$actual" = "$(cat "$KIT/allowed/$name.service")" ]; then
                 :
+            elif [ "/$relative" = /opt/aa/entry-aad ] && regular "$KIT/allowed/$name.service-candidate" &&
+                [ "$actual" = "$(cat "$KIT/allowed/$name.service-candidate")" ]; then
+                :
             elif [ "$actual" != "$expected" ]; then
                 ok=0; break
             fi
@@ -210,6 +213,9 @@ if [ "$MODE" = collect ] || [ "$MODE" = disable ] || [ "$MODE" = nav-disable ] |
 fi
 preflight
 case "$MODE" in
+service-prepare) exec sh "$KIT/service-remote.sh" prepare;;
+service-install) exec sh "$KIT/service-remote.sh" install;;
+service-restore) exec sh "$KIT/service-remote.sh" rollback;;
 check)
     idle; loader_check
     if [ "$(sha "$PLUGIN")" = "$candidate_hash" ]; then echo PROTOTYPE_ON_DISK_RUN_03_DIAGNOSE_AFTER_REBOOT;

@@ -122,7 +122,7 @@ class Connection:
                 self.temp = None
 
 
-def worker(conn, remote, action, session):
+def worker(conn, remote, action, session, completion="PLUGIN_AND_NAV_READER_VERIFIED_ROOT_RO_FULL_HU_REBOOT_REQUIRED"):
     body = "sh " + shlex.quote(remote + "/remote.sh") + " " + action
     body += '; rc=$?; printf "%s\\n" "$rc" >' + shlex.quote(remote + "/reports/worker.exit")
     launch = "sh -c " + shlex.quote(body) + " >" + remote + "/reports/worker.log 2>&1 </dev/null &"
@@ -136,10 +136,10 @@ def worker(conn, remote, action, session):
         + " fi"
     )
     print("[RUNNING] Writer started. Do not reboot or start a second writer.", flush=True)
-    observe_worker(conn, remote, session)
+    observe_worker(conn, remote, session, completion)
 
 
-def observe_worker(conn, remote, session):
+def observe_worker(conn, remote, session, completion="PLUGIN_AND_NAV_READER_VERIFIED_ROOT_RO_FULL_HU_REBOOT_REQUIRED"):
     deadline = time.monotonic() + 120
     shown = ""
     while time.monotonic() < deadline:
@@ -164,7 +164,7 @@ def observe_worker(conn, remote, session):
             print("[FINISHED] Writer exit=" + str(code), flush=True)
             if code:
                 raise RuntimeError("Writer failed. Backup retained; see reports. Do not enable the button.")
-            if "PLUGIN_AND_NAV_READER_VERIFIED_ROOT_RO_FULL_HU_REBOOT_REQUIRED" not in final_log:
+            if completion not in final_log:
                 raise RuntimeError("Writer exited without verified read-only completion. Collect logs before reboot.")
             return
         time.sleep(1)
@@ -189,6 +189,8 @@ def main():
             "status",
             "resume",
             "restore-nav",
+            "service-install",
+            "service-restore",
         ],
     )
     parser.add_argument("host", nargs="?", default="169.254.1.0")
@@ -215,7 +217,7 @@ def main():
             records = sorted(
                 p
                 for p in (HERE / "reports").glob("*-*/connection.txt")
-                if p.parent.name.endswith(("-install", "-restore", "-restore-nav"))
+                if p.parent.name.endswith(("-install", "-restore", "-restore-nav", "-service-install", "-service-restore"))
             )
             if not records:
                 raise RuntimeError("No prior install/restore session found; use 07-collect.")
@@ -227,24 +229,31 @@ def main():
             if not re.fullmatch(r"/tmp/home-shortcut-v3-[0-9a-f]{10}/kit", remote):
                 raise RuntimeError("Invalid previous stage path")
             print("[OBSERVE ONLY] Previous writer: " + remote, flush=True)
-            observe_worker(conn, remote, session)
+            observe_worker(conn, remote, session, values.get("completion", "PLUGIN_AND_NAV_READER_VERIFIED_ROOT_RO_FULL_HU_REBOOT_REQUIRED"))
             return 0
         print("[UPLOAD] Copying the kit folder to HU RAM and verifying every file...", flush=True)
         remote = conn.stage()
+        completion = ("SERVICE_VERIFIED_ROOT_RO_NO_HU_REBOOT_REQUIRED" if args.action.startswith("service-")
+                      else "PLUGIN_AND_NAV_READER_VERIFIED_ROOT_RO_FULL_HU_REBOOT_REQUIRED")
         (session / "connection.txt").write_text(
-            "remote_stage=" + remote + "\nbackup=" + BACKUP + "\nhost=" + args.host + "\n"
+            "remote_stage=" + remote + "\nbackup=" + BACKUP + "\nhost=" + args.host + "\ncompletion=" + completion + "\n"
         )
-        if args.action == "install":
-            result = conn.run("sh " + remote + "/remote.sh prepare", check=False)
+        if args.action in ("install", "service-install"):
+            prepare_action = "service-prepare" if args.action == "service-install" else "prepare"
+            backup = "/var/local/data/AA/combined-service-backup-20261112" if args.action == "service-install" else BACKUP
+            result = conn.run("sh " + remote + "/remote.sh " + prepare_action, check=False)
             (session / "prepare.log").write_text(result.stdout)
             print(result.stdout)
             if result.returncode:
                 raise RuntimeError("Preparation refused; system plugin was not replaced.")
-            conn.get(BACKUP, session)
-            saved = session / Path(BACKUP).name
+            conn.get(backup, session)
+            saved = session / Path(backup).name
             verify(saved, saved / "SHA256SUMS")
             print("MAC_BACKUP_VERIFIED: " + str(saved), flush=True)
-        if args.action in ("install", "restore", "restore-nav"):
+        if args.action in ("service-install", "service-restore"):
+            worker(conn, remote, args.action, session, "SERVICE_VERIFIED_ROOT_RO_NO_HU_REBOOT_REQUIRED")
+            print("NEXT: service updated; Start AA. If the plugin was also replaced, complete its HU reboot first.")
+        elif args.action in ("install", "restore", "restore-nav"):
             worker(conn, remote, args.action, session)
             print(
                 "NEXT: manually fully reboot HU, reconnect, then run 03-diagnose (install) "

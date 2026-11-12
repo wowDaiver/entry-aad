@@ -21,9 +21,10 @@ namespace aa {
 namespace {
 
 // Silence from the phone after which it is gone: a wireless phone can vanish without closing the socket, and its last
-// picture would stay on screen. It pings every second and reports its media status every second, even while iDrive
-// has the screen. Measured on the clock (tests/test_session_silence): car input wakes the thread about 10 times a
-// second. 5 s, so that a short Wi-Fi gap does not end the session.
+// picture would stay on screen. A USB phone observed on G01 can pause traffic in native iDrive; only an idle
+// frame boundary in that state is exempt (EOF and partial-frame timeouts remain). Measured on the clock
+// (tests/test_session_silence): car input wakes the thread about 10 times a second. 5 s, so that a short Wi-Fi gap does
+// not end the session.
 const uint64_t kSilenceMs = 5000;
 const unsigned kFramesLoggedFirst = 40;  // per channel, then one frame in kFramesLoggedEvery
 const unsigned kFramesLoggedEvery = 300;
@@ -54,6 +55,8 @@ AASession::AASession()
       thread_(0),
       vehicleFile_(nullptr),
       softwareVersion_(nullptr),
+      usbTransport_(false),
+      videoProjected_(true),
       videoReady_(false),
       mediaMessages_(0),
       microphoneChunks_(0) {
@@ -202,6 +205,7 @@ bool AASession::start(int client_fd) {
     assembler_.clear();
     inbox_.reset();
     videoReady_ = false;
+    videoProjected_ = true;
     microphoneChunks_ = 0;
     mediaMessages_ = 0;
     memset(mediaSessions_, 0, sizeof(mediaSessions_));
@@ -272,10 +276,11 @@ void AASession::finish() {
 
 // ---- the wire -----------------------------------------------------------------------------------------------------
 
-bool AASession::receiveExactly(uint8_t* to, size_t size) {
+bool AASession::receiveExactly(uint8_t* to, size_t size, bool betweenFrames) {
     size_t got = 0;
     uint64_t lastDataMs = locationClockMs();
     const int wakeFd = inbox_.wakeFd();
+    bool backgroundLogged = false;
     while (got < size && running()) {
         const int fd = socket_;
         if (fd < 0) {
@@ -301,12 +306,23 @@ bool AASession::receiveExactly(uint8_t* to, size_t size) {
         }
         if (ready > 0 && wakeFd >= 0 && FD_ISSET(wakeFd, &readable)) {
             inbox_.emptyWake();
+            const bool wasProjected = videoProjected_;
             sendCarInput();
+            if (!wasProjected && videoProjected_) {
+                lastDataMs = locationClockMs();  // returning from native iDrive gets a fresh receive deadline
+            }
         }
         if (ready == 0 || !FD_ISSET(fd, &readable)) {
             // Silence is measured on the clock: car input wakes this loop far more often than once a second.
             const uint64_t silentMs = locationClockMs() - lastDataMs;
             if (silentMs >= kSilenceMs) {
+                if (usbTransport_ && videoReady_ && !videoProjected_ && betweenFrames && got == 0) {
+                    if (!backgroundLogged) {
+                        printf("[AASession] USB background idle: retaining the connected session in native iDrive.\n");
+                        backgroundLogged = true;
+                    }
+                    continue;  // complete frame boundary only; partial frames still time out, unplug still returns EOF
+                }
                 printf("[AASession] No data from phone for %u s: treating session as dead.\n",
                        static_cast<unsigned>(silentMs / 1000));
                 return false;
@@ -361,7 +377,7 @@ bool AASession::sendSealed(uint8_t channel, const Message& message, uint8_t flag
 
 AASession::Received AASession::receive(uint8_t& channel, Message& message) {
     uint8_t raw[frame::kHeaderSize];
-    if (!receiveExactly(raw, sizeof(raw))) {
+    if (!receiveExactly(raw, sizeof(raw), true)) {
         if (running()) {
             printf("[AASession] Phone closed socket or read error.\n");
         }
@@ -527,6 +543,7 @@ bool AASession::sendSensorEvent(uint32_t type) {
 bool AASession::sendVideoFocus(bool projected, bool unrequested) {
     const bool sent = sendSealed(channel::kVideo, message::videoFocusIndication(projected, unrequested));
     if (sent) {
+        videoProjected_ = projected;
         printf("[AASession] >>> Sent VideoFocusIndication (%s%s) on Channel %u!\n", projected ? "FOCUSED" : "UNFOCUSED",
                unrequested ? ", unrequested" : "", channel::kVideo);
     }

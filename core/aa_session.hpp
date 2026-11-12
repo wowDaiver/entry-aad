@@ -39,6 +39,8 @@ public:
     // Takes the socket and starts the session thread; a session still running is ended first, and its ended
     // callback runs. False when the thread could not start: the socket is closed.
     bool start(int client_fd);
+    // Set only while stopped. A USB phone may stop all traffic while native iDrive owns the screen.
+    void setUsbTransport(bool usb) { usbTransport_ = usb; }
     // Ends the session and joins its thread. The ended callback does not run.
     void stop();
     bool isActive() const { return running(); }
@@ -93,7 +95,8 @@ private:
     void resetCounters();
 
     // The wire (aa_session.cpp).
-    bool receiveExactly(uint8_t* to, size_t size);  // also sends the car's input when it is posted
+    bool receiveExactly(uint8_t* to, size_t size,
+                        bool betweenFrames = false);  // also sends the car's input when it is posted
     bool sendExactly(const uint8_t* data, size_t size);
     bool sendFrame(uint8_t channel, uint8_t flags, const uint8_t* payload, size_t size);
     bool sendPlain(uint8_t channel, const Message& message);
@@ -146,6 +149,8 @@ private:
     // Session thread only.
     TlsClient tls_;
     MessageAssembler assembler_;
+    bool usbTransport_;           // fixed before start(); USB EOF still detects an unplug while backgrounded
+    bool videoProjected_;         // session thread only; true after a successful FOCUSED indication
     bool videoReady_;             // the phone set the video channel up: a focus can go
     uint32_t mediaSessions_[32];  // per channel, the session id of its start indication, echoed in our acks
     uint32_t mediaMessages_;      // media messages received, every channel

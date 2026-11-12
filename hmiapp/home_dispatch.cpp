@@ -236,10 +236,11 @@ bool onOwnedNativeThread() {
 }
 
 bool pollOwnedHomeShortcut(bool connected) {
+    const bool wasRequested = g_requested, wasProbing = g_probe;
     g_requested = access(contract::kHomeShortcut, F_OK) == 0;
     g_probe = access(contract::kHomeShortcutProbe, F_OK) == 0;
     g_connected = connected;
-    if (g_requested || g_probe || g_published || g_queued) {
+    if (g_requested || g_probe || g_published || g_queued || wasRequested != g_requested || wasProbing != g_probe) {
         enqueue();
     }
     return g_clicked.exchange(false);

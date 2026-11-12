@@ -8,6 +8,14 @@ QEMU avec les bibliothèques de la voiture).
 
 ## [Non publié] · PC et essai NAV sur HU 146
 
+- Dossier combiné du 12 novembre : rassemble le correctif G01 single-maneuver de la branche kombi,
+  NAV et le prototype d'accueil dans la même branche/source. Kit : mise à jour et sauvegarde du service
+  AA par 13-service-install, retour au service flèches précédent par 14-service-restore, aucun fichier BMW remplacé.
+- USB en arrière-plan natif : une pause complète entre frames ne ferme plus la session après 5 s sans trafic.
+  EOF et frames partielles gardent leur détection, et le retour projeté réarme le délai. Le sans-fil garde son délai.
+- Le provider natif résout le focus de Media par l'état cible 20 ; type, état, focus et disponibilité du slot
+  restent contrôlés. v6 journalise les métadonnées du probe et permet de le répéter sans reboot.
+
 - Essai v4 : chargement et NAV confirmés, publication d'accueil refusée avant modification du menu.
   v5 résout les fonctions via le handle de libhmicom, pour éviter les adresses PLT canoniques de HmiMain3D.
   Le proc unit vient du CHmiGenMessenger vérifié de l'adapter, et non du champ d'un autre sous-objet.

@@ -387,6 +387,7 @@ void ServiceApp::startProjection(int fd, bool overUsb) {
     if (!overUsb) {
         a->wifiLink.connected(fd);  // before the session owns fd
     }
+    a->session.setUsbTransport(overUsb);
     if (!a->session.start(fd)) {
         a->server.notifySessionEnded();  // start owns/cleans fd even on failure
     } else {

@@ -300,3 +300,19 @@ CommAdapterBase est un sous-objet à +0x54, et son champ optionnel proc unit est
 v5 prend la même queue que les invoke natifs, vérifie les vtables messenger/AppProcUnit,
 et conserve les contrôles Build ID/adresses. La copie de code BMW reste locale ignorée.
 La publication et l'interaction restent à vérifier avec v5.
+
+
+## Dossier combiné du 12 novembre 2026
+
+La branche inclut maintenant les six fichiers du correctif single-maneuver, importés du checkout
+`fix/kombi-single-maneuver` sans modifier ce checkout, ainsi que le prototype home et NAV.
+Le service installé lors des essais v4/v5 conservait SHA 664168fb… et son log annonçait le graphe
+single-maneuver ; aucune perte de ce correctif binaire n'est établie par la disparition des flèches.
+Deux sorties vers BMW ont coupé la session USB par le délai « No data from phone for 5 s ».
+Le dossier combiné ajoute une règle USB limitée aux pauses entre frames pendant le focus natif,
+avec détection EOF maintenue et délai réarmé au retour AA. Validation voiture encore à effectuer.
+
+Le probe v5 atteint le proc unit et le provider, puis refuse l'identité/layout Media avant toute
+publication. v6 utilise le lookup natif par état cible et journalise les métadonnées exactes.
+L'affichage d'un bouton n'est pas encore confirmé. La procédure russe donne le dossier combiné,
+les deux sauvegardes et les retours séparés service/plugin.

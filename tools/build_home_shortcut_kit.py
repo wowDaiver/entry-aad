@@ -24,7 +24,7 @@ FILES = ["opt/aa/entry-aad", "opt/aa/aa-supervisor"] + [
         "EntryAad_ALL_Texts.zip",
     ]
 ]
-ID = "entry-aad-shortcuts-0.12-offline-v5"
+ID = "entry-aad-combined-20261112-v1"
 
 
 def sha(path):
@@ -62,14 +62,7 @@ def archive_files(path, expected):
 def build_012(build):
     source = build / "source-0.12"
     source.mkdir()
-    names = [
-        Path("Makefile"),
-        Path("VERSION"),
-        Path("platform/service_contract.hpp"),
-        Path("platform/vmost_client.cpp"),
-        Path("platform/vmost_client.hpp"),
-    ]
-    names += sorted(p.relative_to(ROOT) for p in (ROOT / "hmiapp").glob("*") if p.suffix in (".cpp", ".hpp"))
+    names = [Path(n) for n in git("ls-files").decode().splitlines()]
     for name in names:
         dest = source / name
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -84,6 +77,10 @@ def build_012(build):
         "make",
         "hmiapp",
         "nav-worker",
+        "entry-aad",
+        "HDR_ROOT=" + str(WORK / "entry-aad-usb/usb-artifacts/headers/usr"),
+        "CXXFLAGS=-std=gnu++0x -O2 -Wall -Wextra -march=armv7-a -mfpu=neon -mfloat-abi=hard -I"
+        + str(BMW / "entrynav2-qemu/lab/vendor/qemu-lab/system/artifacts/hmi-aa-session/dependencies/tls/usr/include"),
         "CXX=" + str(compiler),
         "SYSROOT=" + str(sysroot),
         "HMI_LIBDIRS=-L" + str(aliases) + " -L" + str(normalized),
@@ -92,18 +89,18 @@ def build_012(build):
     with (build / "arm-0.12.log").open("w") as log:
         subprocess.run(command, cwd=source, stdout=log, stderr=subprocess.STDOUT, check=True)
     (build / "source-sha256.json").write_text(json.dumps({str(n): sha(source / n) for n in names}, indent=2) + "\n")
-    return source / "hmiapp/libEntryAad.so", source / "hmiapp/nav-shortcut"
+    return source / "hmiapp/libEntryAad.so", source / "hmiapp/nav-shortcut", source / "entry-aad"
 
 
 def main():
-    build = ROOT / "artifacts/shortcuts-012-offline-build-v5"
+    build = ROOT / "artifacts/combined-20261112-build-v1"
     require(not build.exists(), "Build directory already exists; preserve its evidence or use a new clean worktree")
     build.mkdir(parents=True)
     new = archive_files(
         WORK / "entry-aad-offline-update-0.12.0-rc.2/download/entry-aad-0.12.0-rc.2-armhf.tar",
         "5721f3cfa7dd163be3c10c26db4a3e3fdbea1277a5ee6f9bf00a5bc9cabf0e05",
     )
-    new_binary, worker = build_012(build)
+    new_binary, worker, service = build_012(build)
     dist = ROOT / "artifacts" / ID
     require(not dist.exists(), "Distribution already exists")
     dist.mkdir()
@@ -111,6 +108,15 @@ def main():
     (kit / "payload").mkdir(parents=True)
     (kit / "allowed").mkdir()
     shutil.copy2(ROOT / "offline/home-shortcut/remote.sh", kit / "remote.sh")
+    shutil.copy2(ROOT / "offline/home-shortcut/service-remote.sh", kit / "service-remote.sh")
+    shutil.copy2(service, kit / "payload/entry-aad")
+    previous_service = WORK / "entry-aad-kombi-fix/artifacts/kombi-fix/entry-aad"
+    require(
+        sha(previous_service) == "664168fb998bdd7ed34a31a92f5e57467acb17abf5a019ff9ba7da333b5232bf",
+        "Previous arrow service changed",
+    )
+    shutil.copy2(previous_service, kit / "payload/previous-entry-aad")
+    (kit / "allowed/upstream-0.12.service-candidate").write_text(sha(service) + "\n")
     shutil.copy2(new_binary, kit / "payload/0.12.so")
     shutil.copy2(worker, kit / "payload/nav-shortcut")
     previous = ROOT / "artifacts/entry-aad-shortcuts-0.12-offline-v3/kit/payload/0.12.so"
@@ -125,7 +131,7 @@ def main():
     (kit / "payload/original-0.12.so").write_bytes(new[PLUGIN])
     # Exact v4 candidate already installed during the main-menu trial; rollback remains the tested v3.
     (kit / "allowed/upstream-0.12.upgrade").write_text(
-        "cb29615ac2b07fee11c8bc90347b3d0ecaf59f6ba538eac4acf60617a0e6efad\n"
+        "e9b4786fc16f27d1f971e1e4d3d248adfbdd2ca92380db63b87c1961109a653d\n"
     )
     # Exact already-tested single-maneuver service; only accept its hash, never ship or replace it.
     (kit / "allowed/upstream-0.12.service").write_text(
@@ -165,6 +171,8 @@ def main():
         "status",
         "resume",
         "restore-nav",
+        "service-install",
+        "service-restore",
     ]
     for index, action in enumerate(actions):
         wrapper = dist / (f"{index:02d}-" + ("local-check" if action == "local" else action) + ".sh")
@@ -179,7 +187,7 @@ def main():
         "prototype_source": git("rev-parse", "HEAD").decode().strip(),
         "payload": {p.name: sha(p) for p in sorted((kit / "payload").iterdir())},
         "source_sha256": json.loads((build / "source-sha256.json").read_text()),
-        "scope": "0.12 plugin plus isolated NAV reader; no service/resource update; no HU access during preparation",
+        "scope": "combined 2026-11-12: single-maneuver arrows, NAV, native home prototype and USB background idle; no resource update",
     }
     (dist / "BUILD-INFO.json").write_text(json.dumps(metadata, indent=2) + "\n")
     (dist / "SHA256SUMS").write_text(

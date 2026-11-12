@@ -40,9 +40,22 @@ void (*g_setPriority)(void*, unsigned) = nullptr;
 void (*g_setAvailability)(void*, int) = nullptr;
 unsigned (*g_priority)(void*) = nullptr;
 int (*g_target)(void*) = nullptr;
+unsigned (*g_focusForTarget)(void*, int) = nullptr;
 void** g_providerTable = nullptr;
 float g_mediaDomain = 0;
 unsigned g_mediaPriority = 0;
+// Addresses and scalar metadata only, refreshed on the native thread. No ownership is implied by this snapshot.
+struct ProbeSnapshot {
+    void* root;
+    void* media;
+    void* occupied;
+    void* table;
+    unsigned focus;
+    int target;
+    float domain;
+    unsigned priority;
+};
+ProbeSnapshot g_probeSnapshot = {};
 
 void report(int state, const char* line) {
     if (state != g_reported) {
@@ -145,6 +158,8 @@ bool resolve() {
     OWN_RESOLVE(g_setPriority, void (*)(void*, unsigned), "_ZN13CHmiMenuEntry11setPriorityEj", 0x02553a73);
     OWN_RESOLVE(g_setAvailability, void (*)(void*, int), "_ZN17CHmiMainMenuEntry15setAvailabilityE13EAvailability",
                 0x025535db);
+    OWN_RESOLVE(g_focusForTarget, unsigned (*)(void*, int),
+                "_ZNK20CHmiMenuProviderBase29getMenuEntryFidForTargetStateEi", 0x03519861);
     OWN_RESOLVE(g_priority, unsigned (*)(void*), "_ZNK13CHmiMenuEntry11getPriorityEv", 0x02553b1b);
     OWN_RESOLVE(g_target, int (*)(void*), "_ZNK13CHmiMenuEntry16getTargetStateIdEv", 0x02553ad5);
 #undef OWN_RESOLVE
@@ -165,13 +180,34 @@ bool probe() {
         report(2, "probe: state-1 main-menu provider unavailable; no menu change");
         return false;
     }
-    void* media = findIn(root, 0x1c8a);
+    // Ask the verified provider which native focus opens Media. Focus IDs may follow the configured menu.
+    const unsigned mediaFocus = g_focusForTarget(root, 20);
+    void* media = findIn(root, mediaFocus ? mediaFocus : 0x1c8a);
     void* occupied = findIn(root, kOwnedFocus);
-    const bool valid = media && !occupied && *static_cast<void***>(media) == g_ownedApi.menu.table + 2 &&
-                       g_ownedApi.menu.focus(media) == 0x1c8a && g_target(media) == 20;
+    g_probeSnapshot.root = root;
+    g_probeSnapshot.media = media;
+    g_probeSnapshot.occupied = occupied;
+    g_probeSnapshot.table = media ? *static_cast<void***>(media) : nullptr;
+    const bool knownType = media && g_probeSnapshot.table == g_ownedApi.menu.table + 2;
+    g_probeSnapshot.focus = knownType ? g_ownedApi.menu.focus(media) : 0;
+    g_probeSnapshot.target = knownType ? g_target(media) : -1;
+    g_probeSnapshot.domain = 0;
+    g_probeSnapshot.priority = 0;
+    const bool valid =
+        knownType && !occupied && mediaFocus && g_probeSnapshot.focus == mediaFocus && g_probeSnapshot.target == 20;
+    if (knownType) {
+        memcpy(&g_probeSnapshot.domain, static_cast<unsigned char*>(media) + 0x94, sizeof(float));
+        g_probeSnapshot.priority = g_priority(media);
+    }
     if (valid) {
-        memcpy(&g_mediaDomain, static_cast<unsigned char*>(media) + 0x94, sizeof(g_mediaDomain));
-        g_mediaPriority = g_priority(media);
+        g_mediaDomain = g_probeSnapshot.domain;
+        g_mediaPriority = g_probeSnapshot.priority;
+    }
+    if (g_reported != 3 &&
+        (!valid || !isfinite(g_mediaDomain) || g_mediaDomain < 0 || g_mediaDomain > 128 || g_mediaPriority > 1000000)) {
+        alog("[HomeOwned] profile: root=%p media=%p occupied=%p table=%p focus=0x%x target=%d domain=%.3f priority=%u",
+             root, media, occupied, g_probeSnapshot.table, g_probeSnapshot.focus, g_probeSnapshot.target,
+             static_cast<double>(g_probeSnapshot.domain), g_probeSnapshot.priority);
     }
     if (media) {
         g_ownedApi.menu.release(media);
