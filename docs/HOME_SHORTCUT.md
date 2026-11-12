@@ -255,3 +255,32 @@ Vérifier d'abord le Build ID et le SHA-256 ci-dessus. Les plages ne sont pas un
 profil d'exécution et ne doivent pas être appliquées à une autre version.
 Les preuves détaillées et les binaires de travail restent hors de git. La branche contient le prototype,
 ses tests et cette procédure ; aucune validation matérielle ou publication de version n'est revendiquée.
+
+
+## Prototype v4 : entrée propre et dispatcher natif (12 novembre 2026)
+
+Le probe v3 tournait sur le thread `bmw::Looper` du PluginApp. Son absence de résultat ne prouve
+pas que CarPlay manque dans tous les contextes natifs. v4 ne réutilise pas cet objet : il ajoute
+un `CHmiMainMenuEntry` propre, focus réservé `0x7ff1`, dans le provider principal state 1.
+Le domaine et la priorité viennent de l'entrée Media vérifiée ; la cible native de repli est Media.
+L'action et le libellé Android Auto utilisent la lease du prototype, avec un propriétaire et des
+références explicites. Une collision empêche l'ajout ; un retrait échoué conserve les références
+pour réessayer sans libérer un objet publié. Aucun autre point de menu n'est retiré.
+
+Toutes les opérations de menu passent par `CHmiCoroutineExecuteEvent` et le proc unit du connecteur
+natif. Build IDs, adresses des symboles et vtables sont vérifiés avant l'envoi. Le module propre
+reste chargé pendant la vie des callbacks. La copie autorisée de `libhmicom.so` reste dans les
+artifacts ignorés pour analyse locale ; elle ne fait partie d'aucun kit ni commit.
+
+Validation avant essai : tests de cycle de vie ASan/UBSan, profil ABI HMI 146, compilation ARM,
+exécution ARM sous QEMU du cycle d'entrée et du setter/executor natif de coroutine (RTTI,
+shared_ptr, step(false), destruction), tests du kit sur hôte et BusyBox 1.21 sous QEMU.
+Le test natif libère explicitement événement/job puis quitte sans tester la destruction globale
+hors HMI des bibliothèques BMW. Le lecteur NAV du kit est identique octet par octet au v3 validé.
+L'affichage, la position et la sélection du point propre restent à vérifier sur le véhicule.
+
+Le dossier prêt est `artifacts/entry-aad-shortcuts-0.12-offline-v4` ; suivre
+[la procédure russe](../offline/home-shortcut/README-RU.txt). Le script `12-restore-nav.sh`
+restaure le plugin v3 validé avec NAV actif et accueil désactivé ; le script `06-restore.sh`
+restaure la base officielle sauvegardée. Chaque changement de plugin nécessite un redémarrage
+matériel complet du HU, jamais lancé automatiquement par le kit.

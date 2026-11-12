@@ -24,7 +24,7 @@ FILES = ["opt/aa/entry-aad", "opt/aa/aa-supervisor"] + [
         "EntryAad_ALL_Texts.zip",
     ]
 ]
-ID = "entry-aad-shortcuts-0.12-offline-v3"
+ID = "entry-aad-shortcuts-0.12-offline-v4"
 
 
 def sha(path):
@@ -96,7 +96,7 @@ def build_012(build):
 
 
 def main():
-    build = ROOT / "artifacts/shortcuts-012-offline-build-v3"
+    build = ROOT / "artifacts/shortcuts-012-offline-build-v4"
     require(not build.exists(), "Build directory already exists; preserve its evidence or use a new clean worktree")
     build.mkdir(parents=True)
     new = archive_files(
@@ -113,7 +113,20 @@ def main():
     shutil.copy2(ROOT / "offline/home-shortcut/remote.sh", kit / "remote.sh")
     shutil.copy2(new_binary, kit / "payload/0.12.so")
     shutil.copy2(worker, kit / "payload/nav-shortcut")
+    previous = ROOT / "artifacts/entry-aad-shortcuts-0.12-offline-v3/kit/payload/0.12.so"
+    require(
+        sha(previous) == "a1b8990c4a9f784b44625000b2f98ebb190c8f8615f930dfa5abfe1a4bcb1b58",
+        "Previous NAV plugin mismatch",
+    )
+    shutil.copy2(previous, kit / "payload/previous-0.12.so")
+    previous_worker = previous.parent / "nav-shortcut"
+    require(sha(worker) == sha(previous_worker), "NAV worker changed; preserve the tested vehicle binary")
+    (kit / "allowed/upstream-0.12.previous").write_text(sha(previous) + "\n")
     (kit / "payload/original-0.12.so").write_bytes(new[PLUGIN])
+    # Exact already-tested single-maneuver service; only accept its hash, never ship or replace it.
+    (kit / "allowed/upstream-0.12.service").write_text(
+        "664168fb998bdd7ed34a31a92f5e57467acb17abf5a019ff9ba7da333b5232bf\n"
+    )
     profiles = {"upstream-0.12": (new, "0.12")}
     for name, (files, version) in profiles.items():
         rows = []
@@ -125,6 +138,7 @@ def main():
     firmware = WORK / "entry-aad-review/artifacts/static-146/original146.sha256"
     (kit / "firmware.sha256").write_text(
         "".join(line.replace("  /", "  ", 1) + "\n" for line in firmware.read_text().splitlines())
+        + "990d4fe18c4430c631375e1075bca81478d13f7ca19858059338cc422b9bd31c  opt/hmi/lib/libhmicom.so\n"
     )
     (kit / "KIT_SHA256SUMS").write_text(
         "".join(sha(p) + "  " + str(p.relative_to(kit)) + "\n" for p in sorted(kit.rglob("*")) if p.is_file())
@@ -146,6 +160,7 @@ def main():
         "nav-disable",
         "status",
         "resume",
+        "restore-nav",
     ]
     for index, action in enumerate(actions):
         wrapper = dist / (f"{index:02d}-" + ("local-check" if action == "local" else action) + ".sh")

@@ -52,7 +52,7 @@ def main():
     require(expected is not None, "Build ID guard missing")
     encoded = bytes(int(x, 16) for x in re.findall(r"0x([0-9a-f]{2})", expected[1]))
     require(encoded.hex() == BUILD_ID, "runtime Build ID guard differs")
-    profile = re.findall(r'RESOLVE\([^;]*?"([^"]+)"\s*,\s*(0x[0-9a-f]+)\s*\)', source)
+    profile = re.findall(r'\bRESOLVE\([^;]*?"([^"]+)"\s*,\s*(0x[0-9a-f]+)\s*\)', source)
     require(len(profile) == 19, "incomplete symbol profile")
     for name, address in profile:
         require(name in symbols and symbols[name][0] == int(address, 16), "symbol mismatch: " + name)
@@ -70,7 +70,21 @@ def main():
         require(table[word] == symbols[name][0], "vtable slot mismatch: " + name)
     rtti = symbols["_ZTI24CHmiCarPlayMainMenuEntry"][0]
     require(table[0] == 0 and table[1] == rtti and table[62:64] == (0xFFFFFFF8, rtti), "vtable headers differ")
+    owned = (ROOT / "hmiapp/home_owned_native.cpp").read_text()
+    own_profile = re.findall(r'OWN_RESOLVE\([^;]*?"([^"]+)"\s*,\s*(0x[0-9a-f]+)\s*\)', owned)
+    require(len(own_profile) == 15, "owned-entry API profile incomplete")
+    for name, address in own_profile:
+        require(name in symbols and symbols[name][0] == int(address, 16), "owned symbol mismatch: " + name)
+    va, size = symbols["_ZTV17CHmiMainMenuEntry"]
+    require(size == 264, "owned vtable size changed")
+    own_table = struct.unpack("<66I", mapped_bytes(args.hmi.read_bytes(), va, size))
+    require(own_table[4] == symbols["_ZN17CHmiMainMenuEntry7executeE14EExecuteReason"][0], "owned execute slot")
+    require(own_table[17:20] == table[17:20], "owned label setter slots")
+    va, size = symbols["_ZTV20CHmiMenuProviderBase"]
+    provider = struct.unpack("<38I", mapped_bytes(args.hmi.read_bytes(), va, size))
+    require(provider[8] == symbols["_ZN20CHmiMenuProviderBase12getMenuEntryEj"][0], "provider get slot")
     print("PASS 146 Build ID, 19 named APIs, 66-word vtable and four replaced slots (static only)")
+    print("PASS 15 owned-entry APIs, native main-menu vtable and provider get slot")
 
 
 if __name__ == "__main__":

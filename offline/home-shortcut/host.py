@@ -188,6 +188,7 @@ def main():
             "nav-disable",
             "status",
             "resume",
+            "restore-nav",
         ],
     )
     parser.add_argument("host", nargs="?", default="169.254.1.0")
@@ -214,7 +215,7 @@ def main():
             records = sorted(
                 p
                 for p in (HERE / "reports").glob("*-*/connection.txt")
-                if p.parent.name.endswith(("-install", "-restore"))
+                if p.parent.name.endswith(("-install", "-restore", "-restore-nav"))
             )
             if not records:
                 raise RuntimeError("No prior install/restore session found; use 07-collect.")
@@ -243,7 +244,7 @@ def main():
             saved = session / Path(BACKUP).name
             verify(saved, saved / "SHA256SUMS")
             print("MAC_BACKUP_VERIFIED: " + str(saved), flush=True)
-        if args.action in ("install", "restore"):
+        if args.action in ("install", "restore", "restore-nav"):
             worker(conn, remote, args.action, session)
             print(
                 "NEXT: manually fully reboot HU, reconnect, then run 03-diagnose (install) "

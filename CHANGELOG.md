@@ -8,6 +8,13 @@ QEMU avec les bibliothèques de la voiture).
 
 ## [Non publié] · PC et essai NAV sur HU 146
 
+- Prototype accueil v4 : entrée propre `0x7ff1` dans le provider state 1, opérations routées par
+  `CHmiCoroutineExecuteEvent` vers le proc unit natif, hors du thread `bmw::Looper` du PluginApp.
+  Profil HMI/libhmicom vérifié ; aucune bibliothèque BMW distribuée. NAV reste identique au v3 essayé.
+  Tests PC ASan/UBSan et ARM QEMU : cycle des références, publication/retrait et exécution native de coroutine
+  avec la bibliothèque locale autorisée. Affichage et interaction sur le HU encore à vérifier.
+  Dossier hors ligne v4 : mise à jour depuis v3, statuts/logs et retour au v3 NAV par `12-restore-nav.sh`.
+
 - Essai du 2026-11-12 sur HU 146 : NAV rappelle AA connecté, y compris après MENU et une nouvelle connexion ;
   après Arrêter AA, NAV reste BMW sans lancer AA. Confirmé par l’utilisateur et les journaux ; appel/marche arrière
   et longue durée non essayés. Le probe d’accueil ne trouve pas le focus `0x2535`, même sur l’accueil à tuiles :

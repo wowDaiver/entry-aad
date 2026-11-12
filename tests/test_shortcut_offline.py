@@ -167,6 +167,29 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("UNKNOWN_INSTALLED_VERSION", self.output)
         self.original()
 
+    def test_upgrade_previous_and_restore_verified_nav(self):
+        previous = self.kit / "payload/previous-0.12.so"
+        previous.write_bytes(b"verified-nav-v3")
+        (self.kit / "allowed/upstream-0.12.previous").write_text(sha(previous) + "\n")
+        service = self.root / "opt/aa/entry-aad"
+        service.write_bytes(b"verified-kombi-service")
+        (self.kit / "allowed/upstream-0.12.service").write_text(sha(service) + "\n")
+        files = [
+            str(p.relative_to(self.kit))
+            for p in sorted(self.kit.rglob("*"))
+            if p.is_file() and p.name != "KIT_SHA256SUMS"
+        ]
+        (self.kit / "KIT_SHA256SUMS").write_text(manifest(self.kit, files))
+        (self.root / PLUGIN).write_bytes(previous.read_bytes())
+        self.assertEqual(self.run_step("prepare"), 0, self.output)
+        self.assertEqual(self.run_step("install"), 0, self.output)
+        self.assertEqual(self.run_step("restore-nav"), 0, self.output)
+        self.assertEqual((self.root / PLUGIN).read_bytes(), b"verified-nav-v3")
+        self.assertTrue((self.root / Path(PLUGIN).parent / "nav-shortcut").is_file())
+        self.assertTrue((self.root / "var/local/data/AA/nav-shortcut").is_file())
+        self.assertEqual(service.read_bytes(), b"verified-kombi-service")
+        self.assertIn("ext4 ro,", (self.root / "proc/mounts").read_text())
+
     def test_bad_payload_refused(self):
         (self.kit / "payload/0.12.so").write_bytes(b"bad-payload")
         self.assertNotEqual(self.run_step("prepare"), 0)

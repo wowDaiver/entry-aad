@@ -58,6 +58,12 @@ profile() {
             actual=$(sha "/$relative")
             if [ "/$relative" = "$PLUGIN" ] && [ "$actual" = "$(sha "$KIT/payload/$candidate.so")" ]; then
                 :
+            elif [ "/$relative" = "$PLUGIN" ] && regular "$KIT/allowed/$name.previous" &&
+                [ "$actual" = "$(cat "$KIT/allowed/$name.previous")" ]; then
+                :
+            elif [ "/$relative" = /opt/aa/entry-aad ] && regular "$KIT/allowed/$name.service" &&
+                [ "$actual" = "$(cat "$KIT/allowed/$name.service")" ]; then
+                :
             elif [ "$actual" != "$expected" ]; then
                 ok=0; break
             fi
@@ -149,9 +155,9 @@ probe() {
     touch "$DATA/home-shortcut-probe"
     sleep 3
     [ -f "$DATA/app.log" ] || die 'NO_APP_LOG: plugin did not initialize; use 07-collect and 06-restore'
-    tail -n "+$((lines + 1))" "$DATA/app.log" | grep 'HomeShortcut' >"$KIT/reports/probe.log" || :
+    tail -n "+$((lines + 1))" "$DATA/app.log" | grep -E 'HomeOwned|HomeShortcut' >"$KIT/reports/probe.log" || :
     cat "$KIT/reports/probe.log"
-    grep -q 'probe: native CarPlay home entry found' "$KIT/reports/probe.log" ||
+    grep -q 'probe ready: state-1 provider and Media verified' "$KIT/reports/probe.log" ||
         die 'PROBE_NOT_READY: open the iDrive home screen, repeat 03-diagnose once; otherwise use 05-disable/06-restore'
     echo PROBE_READY_BUTTON_NOT_ENABLED
 }
@@ -220,12 +226,17 @@ prepare)
     verify_backup
     echo BACKUP_PREPARED_ROOT_UNCHANGED
     ;;
-install|restore)
+install|restore|restore-nav)
     idle; verify_backup
     rm -f "$DATA/home-shortcut" "$DATA/home-shortcut-probe" "$DATA/nav-shortcut"
     sleep 3
     if pidof nav-shortcut >/dev/null 2>&1; then die 'NAV_READER_STILL_RUNNING: run 05-disable and collect logs'; fi
     if [ "$MODE" = install ]; then loader_check; source=$KIT/payload/$candidate.so; expected=$candidate_hash;
+    elif [ "$MODE" = restore-nav ]; then
+        source=$KIT/payload/previous-$candidate.so
+        regular "$source" || die 'PREVIOUS_NAV_PLUGIN_MISSING'
+        expected=$(cat "$KIT/allowed/$selected.previous")
+        [ "$(sha "$source")" = "$expected" ] || die 'Previous NAV plugin checksum mismatch'
     else source=$BACKUP/original.so; expected=$original_hash; fi
     [ "$(df -k / | awk 'END{print $4}')" -ge 2048 ] || die 'Less than 2 MiB free on root'
     root_flags=$(mount_row / | awk '{print $4}')
@@ -275,19 +286,21 @@ install|restore)
     [ "$(sha "$temporary")" = "$expected" ] || die 'Staging readback failed'
     # Keep the replacement inode too, so automatic/manual restoration does not orphan a mapped candidate.
     ln "$temporary" "$new_pin"
-    if [ "$MODE" = install ]; then
+    if [ "$MODE" = install ] || [ "$MODE" = restore-nav ]; then
         cp -p "$KIT/payload/nav-shortcut" "$helper_tmp"
         chmod 755 "$helper_tmp"
         [ "$(sha "$helper_tmp")" = "$(sha "$KIT/payload/nav-shortcut")" ] || die 'NAV staging readback failed'
         ln "$helper_tmp" "$new_pin-nav"
     fi
     published=1
-    if [ "$MODE" = install ]; then mv -f "$helper_tmp" "$HELPER"; else rm -f "$HELPER"; fi
+    if [ "$MODE" = install ] || [ "$MODE" = restore-nav ]; then mv -f "$helper_tmp" "$HELPER"; else rm -f "$HELPER"; fi
     mv -f "$temporary" "$PLUGIN"
     rm -f "$DATA/home-shortcut" "$DATA/home-shortcut-probe" "$DATA/nav-shortcut"
-    if [ "$MODE" = install ]; then touch "$DATA/maintenance"; else restore_flags; fi
+    if [ "$MODE" = install ]; then touch "$DATA/maintenance";
+    elif [ "$MODE" = restore-nav ]; then touch "$DATA/maintenance" "$DATA/nav-shortcut";
+    else restore_flags; fi
     [ "$(sha "$PLUGIN")" = "$expected" ] || die 'Installed readback failed'
-    if [ "$MODE" = install ]; then
+    if [ "$MODE" = install ] || [ "$MODE" = restore-nav ]; then
         [ "$(sha "$HELPER")" = "$(sha "$KIT/payload/nav-shortcut")" ] || die 'Installed NAV reader readback failed'
     else
         [ ! -e "$HELPER" ] || die 'NAV reader removal failed'
@@ -305,9 +318,9 @@ enable)
     lines=$(wc -l <"$DATA/app.log")
     touch "$DATA/home-shortcut"
     sleep 3
-    tail -n "+$((lines + 1))" "$DATA/app.log" | grep 'HomeShortcut' >"$KIT/reports/enable.log" || :
+    tail -n "+$((lines + 1))" "$DATA/app.log" | grep -E 'HomeOwned|HomeShortcut' >"$KIT/reports/enable.log" || :
     cat "$KIT/reports/enable.log"
-    if ! grep -q 'experimental shortcut active' "$KIT/reports/enable.log"; then
+    if ! grep -q 'active: owned Android Auto main-menu entry' "$KIT/reports/enable.log"; then
         rm -f "$DATA/home-shortcut"
         die 'ENABLE_FAILED_FLAG_REMOVED: see log above; use 05-disable/06-restore'
     fi

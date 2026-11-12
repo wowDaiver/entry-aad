@@ -192,7 +192,47 @@ void report(int state, const char* message) {
 
 }  // namespace
 
-bool pollHomeShortcut(bool connected) {
+bool resolveHomeMenu146(HomeMenuApi* api) {
+    if (!g_checked) {
+        g_supported = resolveNative();
+        g_checked = true;
+    }
+    if (g_supported) {
+        *api = g_api;
+    }
+    return g_supported;
+}
+
+void* homeRegistry146() {
+#if defined(__linux__) && defined(__arm__)
+    void* holder = g_registry ? g_registry() : nullptr;
+    void* registry = nullptr;
+    if (holder) {
+        memcpy(&registry, static_cast<unsigned char*>(holder) + 8, sizeof(registry));
+    }
+    return registry;
+#else
+    return nullptr;
+#endif
+}
+
+void* homeSymbol146(const char* name, uintptr_t address) {
+#if defined(__linux__) && defined(__arm__)
+    MainModule main = {0, false};
+    dl_iterate_phdr(&inspectMain, &main);
+    return main.matched ? resolve(main, name, address) : nullptr;
+#else
+    (void)name;
+    (void)address;
+    return nullptr;
+#endif
+}
+
+bool pinHomeShortcutCode() {
+    return pinPlugin();
+}
+
+bool pollLegacyHomeShortcut(bool connected) {
     const bool enabled = connected && access(contract::kHomeShortcut, F_OK) == 0;
     const bool probe = access(contract::kHomeShortcutProbe, F_OK) == 0;
     if (!enabled) {
@@ -259,8 +299,13 @@ bool pollHomeShortcut(bool connected) {
 
 void closeHomeShortcut() {
     setHomeShortcutWake(nullptr);
+    closeOwnedHomeShortcut();
     g_home.detach();
     g_blocked = false;
+}
+
+bool pollHomeShortcut(bool connected) {
+    return pollOwnedHomeShortcut(connected);
 }
 
 }  // namespace app

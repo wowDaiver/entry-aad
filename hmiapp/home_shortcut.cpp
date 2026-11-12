@@ -43,6 +43,13 @@ void setHomeShortcutWake(void (*wake)()) {
     g_wake = wake;
 }
 
+void wakeHomeShortcut() {
+    Lock lock;
+    if (g_wake) {
+        g_wake();
+    }
+}
+
 HomeShortcutLease::HomeShortcutLease()
     : api_(),
       entry_(nullptr),
@@ -69,8 +76,9 @@ bool HomeShortcutLease::attach(const HomeMenuApi& api) {
     if (!entry) {
         return false;
     }
-    if (*static_cast<void***>(entry) != api.table + 2 || api.focus(entry) != kFocus ||
-        api.available(entry) != kAvailable || !api.text(entry) || !api.validLabel(api.text(entry))) {
+    if (*static_cast<void***>(entry) != api.table + 2 ||
+        api.focus(entry) != (api.expectedFocus ? api.expectedFocus : kFocus) || api.available(entry) != kAvailable ||
+        !api.text(entry) || !api.validLabel(api.text(entry))) {
         api.release(entry);
         return false;
     }

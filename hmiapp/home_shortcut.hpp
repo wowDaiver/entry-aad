@@ -30,6 +30,7 @@ struct HomeMenuApi {
     void (*setText)(void*, const void*, bool);
     void (*setVariant)(void*, const void*, bool);
     int (*execute)(void*, unsigned);
+    unsigned expectedFocus;  // zero keeps the legacy CarPlay focus; owned entries use their reserved focus
 };
 
 class HomeShortcutLease {
@@ -71,6 +72,14 @@ private:
 
 // Reads the two opt-in files before resolving anything. Returns a click to consume on the app's status poll.
 bool pollHomeShortcut(bool connected);
+bool pollOwnedHomeShortcut(bool connected);
+void closeOwnedHomeShortcut();
+bool resolveHomeMenu146(HomeMenuApi* api);
+void* homeRegistry146();
+void* homeSymbol146(const char* name, uintptr_t address);
+bool pinHomeShortcutCode();
+void setOwnedHomeApp(void* app);
+void wakeHomeShortcut();
 void closeHomeShortcut();
 void setHomeShortcutWake(void (*wake)());  // schedule the app's Runnable without waiting for the status poll
 

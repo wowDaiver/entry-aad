@@ -376,6 +376,7 @@ bool appOnInit(bmw::PluginApp* self) {
     alog("onInit: handlers registered, base onInit -> %d, start automatically %s, USB cable %s", static_cast<int>(ok),
          autostartOn() ? "on" : "off", usbCableOn() ? "on" : "off");
     g_runApp = self;
+    setOwnedHomeApp(self);
     makeRunnable(g_homeRunnable, &homeWakeRun);
     setHomeShortcutWake(&scheduleHomeWake);
     makeRunnable(g_subRunnable, &subscribeRun);
