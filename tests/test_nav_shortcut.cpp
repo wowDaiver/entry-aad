@@ -3,6 +3,7 @@
 // Pure edge/policy tests plus the actual HMI-parent/worker handshake and lifecycle with a fake vMOST library on ARM.
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -75,6 +76,19 @@ void policy() {
 
 #if defined(__linux__)
 void lifecycle(const char* worker) {
+    char directory[] = "/tmp/nav-settingsXXXXXX";
+    CHECK(mkdtemp(directory));
+    evo::app::NavShortcutConfig config;
+    config.carlifeFile = std::string(directory) + "/carlife-shortcut";
+    config.stateFile = std::string(directory) + "/state";
+    config.stopFile = std::string(directory) + "/stop";
+    config.logFile = std::string(directory) + "/reader.log";
+    config.maintenanceFile = std::string(directory) + "/maintenance";
+    FILE* maintenance = fopen(config.maintenanceFile.c_str(), "w");
+    CHECK(maintenance);
+    if (maintenance) {
+        fclose(maintenance);
+    }
     // Only a socket node is needed for VmostClient's availability check; the fake library uses its own socket.
     int marker = socket(AF_UNIX, SOCK_DGRAM, 0);
     sockaddr_un address = {};
@@ -82,7 +96,7 @@ void lifecycle(const char* worker) {
     strcpy(address.sun_path, "/tmp/vmost_sockstream");
     unlink(address.sun_path);
     CHECK(bind(marker, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
-    evo::app::NavShortcut nav;
+    evo::app::NavShortcut nav(config);
     const int initial = g_ready;
     CHECK(!nav.poll(true, worker, 10));
     for (unsigned i = 0; i < 150 && g_ready == initial; ++i) {
@@ -90,8 +104,9 @@ void lifecycle(const char* worker) {
         CHECK(!nav.poll(true, worker, 10));
     }
     CHECK(g_ready == initial + 1);
+    CHECK(access(config.logFile.c_str(), F_OK) == 0);
     if (g_ready != initial + 1) {
-        FILE* log = fopen("/tmp/entry-aad-nav.log", "r");
+        FILE* log = fopen(config.logFile.c_str(), "r");
         char line[512];
         while (log && fgets(line, sizeof(line), log)) {
             fputs(line, stdout);
@@ -127,6 +142,9 @@ void lifecycle(const char* worker) {
     close(sender);
     close(marker);
     unlink("/tmp/vmost_sockstream");
+    unlink(config.logFile.c_str());
+    unlink(config.maintenanceFile.c_str());
+    rmdir(directory);
 }
 #endif
 }  // namespace

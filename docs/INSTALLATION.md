@@ -121,27 +121,10 @@ voiture tout seul. La case *Démarrage automatique* du menu lance Android Auto a
 Android Auto peut aussi passer par un câble USB : cocher *Câble USB au lieu du sans-fil* dans le même menu, voir
 [USB](USB.md).
 
-## Rappeler Android Auto avec NAV (facultatif)
-
-Sur le contrôleur avant CCS35up essayé, NAV peut ramener une session AA déjà connectée depuis
-le menu BMW. Sans session connectée, NAV conserve son fonctionnement BMW ; aucun démarrage
-AA n'est demandé. Les appels, la marche arrière et l'arrêt AA bloquent ce rappel.
-
-Après l'installation, activer par SSH :
-
-```sh
-mkdir -p /var/local/data/AA && touch /var/local/data/AA/nav-shortcut
-```
-
-Pour désactiver, retirer ce fichier ; aucun redémarrage HMI n'est nécessaire :
-
-```sh
-rm -f /var/local/data/AA/nav-shortcut
-```
-
-Le lecteur isolé utilise `vmostFblockShadowRegister(E5.03)` et deux Get en lecture seule
-(`C47`, `C4F`) ; il ne supprime aucun événement BMW. Journal : `/tmp/entry-aad-nav.log`.
-Cette fonction ne modifie pas le menu d'accueil. Détails d'essai : [compatibilité](COMPATIBILITE.md#rappel-nav).
+Les raccourcis facultatifs NAV et CarLife sont désactivés par défaut. Leur activation ajoute du trafic MOST
+(abonnement shadow E5.03 et Get C47/C4F ; avec CarLife, fournisseur 24.71 et AppState CF1).
+Réglages et désactivation : [maintenance](MAINTENANCE.md#rappeler-android-auto-avec-nav) ;
+essais et limites : [compatibilité](COMPATIBILITE.md#rappel-nav).
 
 ## Mettre à jour
 

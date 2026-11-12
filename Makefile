@@ -95,9 +95,10 @@ hmiapp/libEntryAad.so: $(HMI_OBJ)
 	$(CXX) $(CXXFLAGS) -fPIC -shared -Wl,-soname,libEntryAad.so $^ -o $@ \
 	    $(LDSHLIB) $(HMI_LIBDIRS) -l:libAppFramework.A.so -l:libCoreFramework.A.so -lpthread -ldl
 
-# Isolated read-only controller listener; the HMI app recalls an existing AA session.
-hmiapp/nav-shortcut: hmiapp/nav_worker.cpp hmiapp/nav_key.hpp platform/vmost_client.cpp platform/vmost_client.hpp
-	$(CXX) $(CXXFLAGS) hmiapp/nav_worker.cpp platform/vmost_client.cpp -o $@ $(LDSHLIB) -ldl
+# Isolated controller listener and opt-in native CarLife provider; HMI guards all AA recalls.
+hmiapp/nav-shortcut: hmiapp/nav_worker.cpp hmiapp/nav_key.hpp hmiapp/carlife_provider.cpp \
+                    hmiapp/carlife_provider.hpp hmiapp/carlife_protocol.hpp platform/vmost_client.cpp platform/vmost_client.hpp
+	$(CXX) $(CXXFLAGS) hmiapp/nav_worker.cpp hmiapp/carlife_provider.cpp platform/vmost_client.cpp -o $@ $(LDSHLIB) -ldl
 
 # Read-only diagnostics, run by hand on the car; neither is part of a release.
 dev-tools: evo-check evo-capture
@@ -144,7 +145,7 @@ tests/evo-check-host:
 	    platform/evo_process.cpp $(HOST_DBUS) -o $@
 
 test-host: test-parsers test-spp-host test-kombi-host test-gps-host test-capture-host test-usb-host \
-           tests/evo-check-host test-nav-host
+           tests/evo-check-host test-nav-host test-carlife-host
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_evo_elf.cpp -o tests/test-evo-elf
 	if [ -f "$(SPP_FIXTURE_LIB)" ]; then ENTRY_AAD_FIXTURE_LIB="$(SPP_FIXTURE_LIB)" ./tests/test-evo-elf; else ./tests/test-evo-elf; fi
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_spp_snapshot.cpp platform/evo_spp_snapshot.cpp -o tests/test-spp-snapshot
@@ -212,9 +213,16 @@ test-spp-host: tests/evo-check-host
 .PHONY: test-nav-host
 test-nav-host:
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_nav_shortcut.cpp hmiapp/nav_shortcut.cpp -ldl -o tests/test-nav-shortcut
-	$(HOST_CXX) $(HOST_FLAGS) hmiapp/nav_worker.cpp platform/vmost_client.cpp -ldl -o tests/nav-shortcut-worker
+	$(HOST_CXX) $(HOST_FLAGS) hmiapp/nav_worker.cpp hmiapp/carlife_provider.cpp platform/vmost_client.cpp -ldl -o tests/nav-shortcut-worker
 	$(HOST_CXX) $(HOST_FLAGS) -fPIC -shared tests/fake_nav_vmost.cpp -o tests/libvmostclient.so.1
 	LD_LIBRARY_PATH="$(CURDIR)/tests:$${LD_LIBRARY_PATH}" ./tests/test-nav-shortcut "$(CURDIR)/tests/nav-shortcut-worker"
+
+.PHONY: test-carlife-host
+# Both lifecycle tests use the fake provider's sockets: finish NAV first, then reuse its worker and library.
+test-carlife-host: test-nav-host
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_carlife_shortcut.cpp hmiapp/carlife_provider.cpp \
+	    platform/vmost_client.cpp hmiapp/nav_shortcut.cpp -ldl -o tests/test-carlife-shortcut
+	LD_LIBRARY_PATH="$(CURDIR)/tests:$${LD_LIBRARY_PATH}" ./tests/test-carlife-shortcut "$(CURDIR)/tests/nav-shortcut-worker"
 
 test-kombi-host:
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_kombi_phone.cpp platform/kombi_phone.cpp -o tests/test-kombi-phone

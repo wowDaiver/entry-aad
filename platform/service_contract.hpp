@@ -19,8 +19,6 @@ constexpr char kNavShortcutWorker[] = "/opt/hmi/data/ro/Plugins/EntryAad/nav-sho
 
 // ---- settings and logs, on the data partition (kept across restarts) ----------------------------------------------
 constexpr char kDataDir[] = "/var/local/data/AA";
-constexpr char kNavShortcut[] = "/var/local/data/AA/nav-shortcut";  // opt-in: NAV recalls connected AA
-constexpr char kNavShortcutLog[] = "/tmp/entry-aad-nav.log";
 constexpr char kAutostart[] = "/var/local/data/AA/autostart";         // present: Android Auto starts with iDrive
 constexpr char kEntryDirect[] = "/var/local/data/AA/entry-direct";    // present: the iDrive row opens Android Auto
 constexpr char kMaintenance[] = "/var/local/data/AA/maintenance";     // present: the app and the service keep logs
@@ -28,6 +26,10 @@ constexpr char kKombiOff[] = "/var/local/data/AA/kombi-off";          // present
 constexpr char kKombiShown[] = "/var/local/data/AA/kombi-nav.shown";  // an arrow may still be on the cluster
 constexpr char kPhoneGps[] = "/var/local/data/AA/gps-telephone";      // present: the phone keeps its own GPS
 constexpr char kVehicle[] = "/var/local/data/AA/vehicle";             // model=... and year=... told to the phone
+// Present: the NAV button recalls an already connected Android Auto session.
+constexpr char kNavShortcut[] = "/var/local/data/AA/nav-shortcut";
+// Present: register the native CarLife shortcut, visible while Android Auto is connected.
+constexpr char kCarLifeShortcut[] = "/var/local/data/AA/carlife-shortcut";
 // Present: Android Auto over a USB cable instead of wireless. Empty, or the one USB port to use ("1-1").
 constexpr char kUsb[] = "/var/local/data/AA/usb";
 constexpr char kAppLog[] = "/var/local/data/AA/app.log";
@@ -37,6 +39,7 @@ constexpr char kAppGuard[] = "/var/local/data/AA/app-guard";   // crash guard: 3
 constexpr char kBootGuard[] = "/var/local/data/AA/bootguard";  // automatic starts within 15 minutes
 
 // ---- run time, in /tmp (memory, gone at the next start) -----------------------------------------------------------
+constexpr char kNavShortcutLog[] = "/tmp/entry-aad-nav.log";
 constexpr char kServiceDir[] = "/tmp/entry-aa-service";
 constexpr char kServiceStop[] = "/tmp/entry-aa-service/STOP";  // created by the app: the supervisor stops
 constexpr char kServiceLog[] = "/tmp/entry-aa-service.log";

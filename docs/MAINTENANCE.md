@@ -1,8 +1,8 @@
 # Maintenance et réglages
 
 Tout se règle par de petits fichiers dans `/var/local/data/AA`, sur la partition de données : rien à remonter en écriture.
-Un changement vaut au prochain démarrage d'Android Auto (menu *Arrêter* puis *Démarrer*). Les commandes se tapent dans une
-session SSH sur l'unité ([installation](INSTALLATION.md#1-copier-larchive-dans-la-voiture)).
+Sauf indication contraire, un changement vaut au prochain démarrage d'Android Auto (menu *Arrêter* puis *Démarrer*).
+Les commandes se tapent dans une session SSH sur l'unité ([installation](INSTALLATION.md#1-copier-larchive-dans-la-voiture)).
 
 ## Réglages
 
@@ -14,6 +14,8 @@ Le service ne lit aucun réglage dans son environnement : ses valeurs sont fixes
 | `usb` | Présent : Android Auto par câble USB au lieu du sans-fil (case *Câble USB au lieu du sans-fil* du menu). Vide, ou le nom de la seule prise à surveiller : voir [USB](USB.md) |
 | `autostart` | Présent : Android Auto démarre avec l'iDrive (case *Démarrage automatique* du menu) |
 | `entry-direct` | Présent : la ligne *Android Auto* de l'iDrive ouvre directement Android Auto, au lieu de son menu |
+| `nav-shortcut` | Présent : NAV rappelle une session Android Auto connectée en arrière-plan. Relu pendant le fonctionnement ; désactivé par défaut |
+| `carlife-shortcut` | Présent : bouton natif CarLife sur l'accueil et dans Média/Radio, visible pendant une session Android Auto connectée. Relu pendant le fonctionnement ; désactivé par défaut |
 | `kombi-off` | Présent : rien n'est envoyé au compteur ni à la tête haute |
 | `gps-telephone` | Présent : le téléphone garde son propre GPS, celui de la voiture n'est pas transmis |
 | `maintenance` | Présent : l'appli et le service gardent leurs journaux |
@@ -24,6 +26,63 @@ Exemple, couper le guidage sur le compteur, puis le rétablir :
 touch /var/local/data/AA/kombi-off
 rm /var/local/data/AA/kombi-off
 ```
+
+### Rappeler Android Auto avec NAV
+
+Sur le contrôleur avant CCS35up essayé, NAV peut ramener une session Android Auto déjà connectée depuis
+le menu BMW. Sans session connectée, NAV conserve son fonctionnement BMW ; aucun démarrage
+Android Auto n'est demandé. Les appels, la marche arrière et l'arrêt Android Auto bloquent ce rappel.
+
+Après l'installation, activer par SSH :
+
+```sh
+mkdir -p /var/local/data/AA && touch /var/local/data/AA/nav-shortcut
+```
+
+Pour désactiver, retirer ce fichier ; aucun redémarrage de l'iDrive n'est nécessaire :
+
+```sh
+rm -f /var/local/data/AA/nav-shortcut
+```
+
+Le lecteur isolé utilise `vmostFblockShadowRegister(E5.03)` et deux Get en lecture seule
+(`C47`, `C4F`) ; il ne supprime aucun événement BMW. Journal en profil maintenance : `/tmp/entry-aad-nav.log`.
+Le rappel NAV seul ne modifie pas le menu d'accueil. Le fournisseur MOST CarLife ci-dessous est un réglage distinct.
+Détails d'essai : [compatibilité](COMPATIBILITE.md#rappel-nav).
+
+### Bouton natif sur l'accueil
+
+Le fichier `carlife-shortcut` active le slot natif CarLife de l'accueil et sa source dans Média/Radio.
+Le bouton apparaît seulement pendant une session Android Auto connectée ; Stop le masque, la reconnexion le réaffiche.
+L'appui rappelle Android Auto par le même chemin de l'iDrive que Open, avec les gardes d'appel, marche arrière et arrêt.
+Aucune nouvelle session n'est démarrée par le bouton. La présence du CarLife chinois dans le menu n'est pas requise
+sur l'unité européenne 146 essayée. L'essai ne garantit pas les autres firmwares.
+
+Après installation du nouveau plugin et redémarrage complet de l'unité :
+
+```sh
+mkdir -p /var/local/data/AA && touch /var/local/data/AA/carlife-shortcut
+```
+
+Pour désactiver le fournisseur MOST, sans désactiver NAV :
+
+```sh
+rm -f /var/local/data/AA/carlife-shortcut
+```
+
+Les deux fichiers sont indépendants ; le même processus isolé sert les deux fonctions. Journal en profil maintenance :
+`/tmp/entry-aad-nav.log`, préfixe `[CarLifeShortcut]`. Le code enregistre le fournisseur MOST FB 24.71, publie
+AppState CF1 (0 visible, 1 caché), répond aux abonnements inconnus par l'erreur standard et relaie Set CE8
+au thread de l'iDrive. Il apprend l'adresse du contrôleur dans l'abonnement, refuse un slot occupé et masque/
+désenregistre son propre fournisseur MOST à l'arrêt. Les nouveaux appels synchrones du fournisseur MOST sont limités à deux
+secondes : un blocage termine le processus isolé, sans bloquer HmiMain3D et sans boucle de redémarrage automatique.
+
+Le nom et les icônes sont les ressources CarLife d'origine, par exemple « n.t.a. (ASIA) ».
+Le fournisseur MOST ne modifie aucun fichier BMW. La personnalisation Android Auto essayée sur la voiture était une
+opération locale séparée sur text.db et quatre PNG ; ces fichiers BMW ne sont pas distribués par ce PR.
+
+Les fichiers sont relus pendant le fonctionnement : les changements ne demandent pas de redémarrage de l'iDrive.
+Si le processus isolé échoue, retirer les deux fichiers puis réactiver le raccourci voulu pour réessayer.
 
 ## Journaux
 
@@ -38,12 +97,16 @@ touch /var/local/data/AA/maintenance
 |---|---|---|
 | Appli de l'iDrive | `/var/local/data/AA/app.log`, et `app.old.log` après rotation | 512 Ko au plus |
 | Service Android Auto | `/tmp/entry-aa-service.log` | en mémoire, perdu au redémarrage |
+| Raccourcis NAV et CarLife | `/tmp/entry-aad-nav.log` | en mémoire, perdu au redémarrage ; recréé au démarrage du processus isolé |
 
 Depuis le PC :
 
 ```sh
 scp root@169.254.1.0:/var/local/data/AA/app.log root@169.254.1.0:/tmp/entry-aa-service.log .
 ```
+
+Pour journaliser les raccourcis, créer `maintenance` avant leur activation. Si le processus isolé tourne déjà,
+retirer `nav-shortcut` et `carlife-shortcut`, puis réactiver les réglages voulus : son journal est choisi au démarrage.
 
 ### Qualité du Wi-Fi
 
@@ -73,7 +136,7 @@ pas de ligne `[WifiLink]`.
 Pour revenir à zéro journal :
 
 ```sh
-rm -f /var/local/data/AA/maintenance /var/local/data/AA/app.log /var/local/data/AA/app.old.log /tmp/entry-aa-service.log
+rm -f /var/local/data/AA/maintenance /var/local/data/AA/app.log /var/local/data/AA/app.old.log /tmp/entry-aa-service.log /tmp/entry-aad-nav.log
 ```
 
 ## Garde-fou

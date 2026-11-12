@@ -102,15 +102,43 @@ Ces protections sont testées sur PC, jamais sur une autre voiture que celle de 
 ## Rappel NAV
 
 Essai du 12 novembre 2026 sur G01 EntryNav2 `002.146.002` avec contrôleur avant CCS35up :
-NAV ramène AA connecté depuis le menu BMW, y compris après MENU et après une reconnexion.
-Après Stop AA, NAV conserve son action BMW et ne lance pas AA. L'utilisateur et les journaux
+NAV ramène Android Auto connecté depuis le menu BMW, y compris après MENU et après une reconnexion.
+Après Stop Android Auto, NAV conserve son action BMW et ne lance pas Android Auto. L'utilisateur et les journaux
 confirment ces cas sur la base 0.12.0-rc.2 ; le portage sur la branche actuelle est testé sur PC.
 
 Le fichier `/var/local/data/AA/nav-shortcut` active cette fonction, désactivée par défaut.
 Seuls E5.03/C47 et C4F sont écoutés, dans un processus isolé ; l'état vMOST de HmiMain3D n'est
 pas touché. Un état initial déjà appuyé, le toucher, un maintien ou un statut dupliqué ne
-produisent pas de nouveau rappel. Le lecteur n'envoie que des Get en lecture seule.
+produisent pas de nouveau rappel. Sans `carlife-shortcut`, le lecteur n'envoie que des Get en lecture seule.
 
-Appels, marche arrière, arrêt AA et session déjà visible bloquent le rappel dans les tests PC.
+Appels, marche arrière, arrêt Android Auto et session déjà visible bloquent le rappel dans les tests PC.
 Ces protections, les autres contrôleurs et la longue durée n'ont pas encore été essayés en voiture.
-Aucun raccourci d'accueil ni changement de délai USB ne fait partie de cette fonction.
+Le bouton d'accueil ci-dessous est un réglage distinct ; aucun délai USB n'est modifié.
+
+## Slot natif CarLife sur l'accueil
+
+Essai confirmé le 12 novembre 2026 sur G01 / EntryNav2 002.146.002, base rc.2 avec le service de la voiture :
+le bouton natif est apparu avant les tuiles, l'appui rappelle Android Auto, Stop le masque et une nouvelle connexion
+le réaffiche. NAV reste fonctionnel. L'iDrive a souscrit à CF1 avec son adresse réelle 0x0100 ; les journaux
+confirment Status visible/caché et les appuis CE8 depuis l'accueil et la source Média.
+Le fournisseur MOST utilise un client vMOST isolé, jamais de vmostConnect dans le processus BMW.
+Le portage dans ce PR conserve le contrôle natif de la branche actuelle (pas de retour à l'ancien port UDP).
+Les protections d'appel/marche arrière et la longue durée restent non validées en voiture.
+
+La photo du résultat peut montrer le libellé et l'icône Android Auto : cette personnalisation a été appliquée
+localement, séparément. Le PR conserve les ressources BMW d'origine. La duplication du point d'entrée du plugin
+et de la source native est connue ; voir la proposition ConnectedDrive ci-dessous.
+
+Mécanisme trouvé par RRudkinp dans [issue #55](https://github.com/Sq00ky/Supra-iDrive6-Android-Auto/issues/55) ;
+protocole également documenté par [deathwalker80](https://github.com/deathwalker80/nbt-aa-tile).
+
+**Deux entrées dans Média/Radio.** La source native s'ajoute au point d'entrée permanent du plugin.
+Après personnalisation, les deux peuvent s'appeler Android Auto. Proposition, comme dans
+[issue #55](https://github.com/Sq00ky/Supra-iDrive6-Android-Auto/issues/55) : laisser la source native
+comme accès direct et déplacer le plugin dans ConnectedDrive, avec un libellé de gestion Android Auto.
+Ce dernier doit toujours ouvrir Start/Stop/réglages, même connecté, au lieu de suivre `entry-direct`.
+Le déplacement est une proposition pour revue, pas un changement appliqué ici. Les valeurs 4475/50 données
+pour NBT Evo dans issue #55 doivent être vérifiées sur EntryNav2 avant modification de notre XML.
+L'affichage du nom de téléphone via DeviceInfo reste une amélioration distincte.
+
+Activation et désactivation des deux raccourcis : [maintenance](MAINTENANCE.md#rappeler-android-auto-avec-nav).

@@ -11,19 +11,32 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "carlife_provider.hpp"
 #include "nav_key.hpp"
 
 namespace {
 evo::app::NavKeyEdges g_edges;
 unsigned g_events = 0;
 bool g_peer = true;
+volatile sig_atomic_t g_stop = 0;
+evo::app::CarLifeProvider* g_carlife = nullptr;
+
+void stop(int) {
+    g_stop = 1;
+}
 
 bool notify(const char* message, size_t size) {
     return send(0, message, size, MSG_DONTWAIT | MSG_NOSIGNAL) == static_cast<ssize_t>(size);
 }
 void message(void* raw, void*) {
     evo::VmostMsgView view;
-    if (evo::parseVmostMsg(raw, view) && g_edges.feed(view)) {
+    if (!evo::parseVmostMsg(raw, view)) {
+        return;
+    }
+    if (g_carlife && g_carlife->feed(view)) {
+        g_peer = notify("HOME", 4);
+    }
+    if (g_edges.feed(view)) {
         g_peer = notify("NAV", 3);
         if (++g_events <= 200) {
             printf("[NavShortcut] NAV edge %u: %s\n", g_events, g_peer ? "sent to HMI" : "peer unavailable");
@@ -34,7 +47,7 @@ void message(void* raw, void*) {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    if (argc != 2) {
+    if (argc != 5) {
         return 2;
     }
     char* end = nullptr;
@@ -43,6 +56,13 @@ int main(int argc, char** argv) {
         getppid() != parent) {
         return 2;
     }
+    struct sigaction action = {};
+    action.sa_handler = &stop;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGTERM, &action, nullptr);
+    sigaction(SIGINT, &action, nullptr);
+    action.sa_handler = SIG_DFL;
+    sigaction(SIGALRM, &action, nullptr);
     evo::VmostClient client;
     if (client.load() != evo::VmostClient::kLoaded) {
         printf("[NavShortcut] FAIL: vMOST library/socket unavailable: %s\n", client.error().c_str());
@@ -68,22 +88,38 @@ int main(int argc, char** argv) {
         }
     }
     int result = 3;
+    evo::app::CarLifeProvider carlife(client);
+    g_carlife = &carlife;
     if (ready && notify("READY", 5)) {
         printf("[NavShortcut] READY: shadow E5.03, read-only Get C47/C4F; native BMW input unchanged\n");
-        while (getppid() == parent && g_peer) {
+        while (!g_stop && getppid() == parent && g_peer) {
+            const bool home = access(argv[2], F_OK) == 0;
+            // Provider requests are synchronous. A stalled daemon must only end this worker, never stall HMI.
+            alarm(2);
+            carlife.poll(home, home && evo::app::carLifeSessionConnected(argv[3], argv[4]));
+            alarm(0);
             pollfd item = {fd, POLLIN, 0};
             const int rc = poll(&item, 1, 100);
             if ((rc < 0 && errno != EINTR) || (item.revents & (POLLERR | POLLHUP | POLLNVAL))) {
                 break;
             }
-            if (rc > 0 && (item.revents & POLLIN) && client.processMessages() != 0) {
-                break;
+            if (rc > 0 && (item.revents & POLLIN)) {
+                alarm(home ? 2 : 0);
+                const int processed = client.processMessages();
+                alarm(0);
+                if (processed != 0) {
+                    break;
+                }
             }
         }
         result = 4;
     } else {
         printf("[NavShortcut] FAIL: registration/filter/descriptor refused\n");
     }
+    alarm(2);
+    carlife.close();
+    alarm(0);
+    g_carlife = nullptr;
     if (registered) {
         client.shadowDeregister(0xe5, 3);
     }

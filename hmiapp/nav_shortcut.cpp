@@ -16,6 +16,7 @@
 
 #include "../platform/service_contract.hpp"
 #include "app_log.hpp"
+#include "log_profile.hpp"
 #include "spawn_attr.hpp"
 
 extern char** environ;
@@ -45,7 +46,28 @@ bool keepReaperResident() {
 }
 }  // namespace
 
-NavShortcut::NavShortcut() : pid_(0), socket_(-1), attempted_(false), ready_(false), started_(0), stopped_(0) {}
+NavShortcutConfig::NavShortcutConfig()
+    : carlifeFile(contract::kCarLifeShortcut),
+      stateFile(contract::kStateFile),
+      stopFile(contract::kServiceStop),
+      logFile(contract::kNavShortcutLog),
+      maintenanceFile(contract::kMaintenance) {}
+
+NavShortcut::NavShortcut(const NavShortcutConfig& config)
+    : config_(config),
+      pid_(0),
+      socket_(-1),
+      attempted_(false),
+      ready_(false),
+      homePressed_(false),
+      started_(0),
+      stopped_(0) {}
+
+bool NavShortcut::takeHomePress() {
+    const bool pressed = homePressed_;
+    homePressed_ = false;
+    return pressed;
+}
 
 void NavShortcut::stop(long now) {
     if (socket_ >= 0) {
@@ -53,6 +75,7 @@ void NavShortcut::stop(long now) {
         socket_ = -1;
     }
     ready_ = false;
+    homePressed_ = false;
     if (pid_ > 0 && !stopped_) {
         kill(pid_, SIGTERM);
         stopped_ = now;
@@ -65,7 +88,7 @@ bool NavShortcut::poll(bool enabled, const char* helper, long now) {
         int status = 0;
         const pid_t done = waitpid(pid_, &status, WNOHANG);
         if (done == pid_ || (done < 0 && errno == ECHILD)) {
-            alog("[NavShortcut] reader ended (status %d); toggle nav-shortcut off/on to retry", status);
+            alog("[NavShortcut] reader ended (status %d); disable both shortcuts, then enable one to retry", status);
             pid_ = 0;
             stop(now);
             stopped_ = 0;
@@ -105,15 +128,21 @@ bool NavShortcut::poll(bool enabled, const char* helper, long now) {
         if (!rc) {
             rc = posix_spawn_file_actions_adddup2(&actions, pair[1], 0);
             if (!rc) {
-                rc = posix_spawn_file_actions_addopen(&actions, 1, contract::kNavShortcutLog,
-                                                      O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                rc = posix_spawn_file_actions_addopen(
+                    &actions, 1, serviceLogPath(config_.maintenanceFile.c_str(), config_.logFile.c_str()),
+                    O_WRONLY | O_CREAT | O_TRUNC, 0600);
             }
             if (!rc) {
                 rc = posix_spawn_file_actions_adddup2(&actions, 1, 2);
             }
             char parent[24];
             snprintf(parent, sizeof(parent), "%ld", static_cast<long>(getpid()));
-            char* args[] = {const_cast<char*>(helper), parent, nullptr};
+            char* args[] = {const_cast<char*>(helper),
+                            parent,
+                            const_cast<char*>(config_.carlifeFile.c_str()),
+                            const_cast<char*>(config_.stateFile.c_str()),
+                            const_cast<char*>(config_.stopFile.c_str()),
+                            nullptr};
             if (!rc) {
                 rc = posix_spawn(&pid_, helper, &actions, &attributes, args, environ);
             }
@@ -142,9 +171,11 @@ bool NavShortcut::poll(bool enabled, const char* helper, long now) {
             }
             if (count == 5 && !memcmp(message, "READY", 5)) {
                 ready_ = true;
-                alog("[NavShortcut] READY: reader registered; NAV opens connected AA from iDrive");
+                alog("[NavShortcut] READY: reader registered; shortcut requests pass through HMI guards");
             } else if (ready_ && count == 3 && !memcmp(message, "NAV", 3)) {
                 pressed = true;
+            } else if (ready_ && count == 4 && !memcmp(message, "HOME", 4)) {
+                homePressed_ = true;
             }
         }
     }

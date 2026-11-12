@@ -181,6 +181,14 @@ void startServiceOrShow() {
     }
 }
 
+void openConnectedProjection(const char* source) {
+    if (g_runApp && readyToShow(readServiceState())) {
+        g_hold.showAndHold(source, monoSeconds());
+    } else {
+        alog("%s ignored: no eligible connected session", source);
+    }
+}
+
 NavShortcut g_nav;
 
 bool onStartRow(void*, const bmw::Parcel&) {
@@ -304,13 +312,18 @@ void statusRun(void*) {
         g_shownText = want;
     }
     setConnectingAnimation(app, connecting);
-    if (g_nav.poll(access(contract::kNavShortcut, F_OK) == 0, contract::kNavShortcutWorker, monoSeconds())) {
+    const bool navEnabled = access(contract::kNavShortcut, F_OK) == 0;
+    const bool carlifeEnabled = access(contract::kCarLifeShortcut, F_OK) == 0;
+    if (g_nav.poll(navEnabled || carlifeEnabled, contract::kNavShortcutWorker, monoSeconds()) && navEnabled) {
         // NAV inside AA is already handled by the service. Only recall a connected background session here.
         if (navRecallAllowed(readServiceState(), stopInProgress(), callActive(), lastGear() == kReverseGear)) {
-            g_hold.showAndHold("NAV shortcut", monoSeconds());
+            openConnectedProjection("NAV shortcut");
         } else {
             alog("[NavShortcut] NAV ignored: AA visible, disconnected, stopping, call or reverse");
         }
+    }
+    if (g_nav.takeHomePress() && carlifeEnabled) {
+        openConnectedProjection("CarLife home shortcut");
     }
     // Menu: "Stop Android Auto" only while it runs; the call state is (re)sent when the phone connects.
     static int s_stopShown = -1;

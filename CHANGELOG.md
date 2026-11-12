@@ -8,15 +8,23 @@ QEMU avec les bibliothèques de la voiture).
 
 ## [Non publié]
 
-- Raccourci NAV facultatif (`nav-shortcut`) : depuis BMW, rappelle seulement une session AA
-  connectée et en arrière-plan. Sans AA, NAV reste BMW ; aucun démarrage AA demandé.
-  Appels, marche arrière et arrêt AA bloquent le rappel.
-- Lecteur séparé pour ne pas connecter le client vMOST global dans HmiMain3D. Nouveau trafic :
-  abonnement shadow E5.03 et Get en lecture seule C47/C4F ; aucun événement BMW supprimé.
-  Le lecteur est inclus dans la compilation HMI et l'archive d'installation.
-- Essai en voiture le 12 novembre 2026 sur G01 EntryNav2 002.146.002, base 0.12.0-rc.2 : retour
-  après MENU et reconnexion confirmé ; après Stop, NAV reste BMW. Portage actuel vérifié sur PC.
-  Appels, marche arrière et longue durée restent à valider en voiture.
+### Ajouté
+
+- Rappel facultatif d'une session Android Auto connectée avec NAV (`nav-shortcut`), depuis les menus BMW.
+  Sans session connectée, NAV conserve son action BMW ; appels, marche arrière et arrêt bloquent le rappel.
+  Le lecteur est un processus séparé : nouveau trafic MOST, abonnement shadow E5.03 et Get C47/C4F en lecture
+  seule, sans suppression d'événement BMW. Créer `/var/local/data/AA/nav-shortcut` pour l'activer.
+  Essayé le 12 novembre 2026 sur G01 / EntryNav2 002.146.002, base 0.12.0-rc.2 : retour après MENU et reconnexion
+  confirmé ; après arrêt, NAV reste BMW. Portage actuel vérifié sur PC ; appels, marche arrière, autres contrôleurs
+  et longue durée restent à valider en voiture.
+- Bouton natif CarLife facultatif (`carlife-shortcut`) sur l'accueil et dans Média/Radio, visible pendant une session
+  Android Auto connectée, avec les mêmes protections de rappel. Créer `/var/local/data/AA/carlife-shortcut`
+  pour l'activer. Nouveau trafic MOST dans le processus isolé : fournisseur 24.71, Status CF1, erreurs
+  d'abonnements et réception de Set CE8. Le code refuse un emplacement occupé, limite les appels synchrones à
+  deux secondes et masque/désenregistre son propre fournisseur à l'arrêt. Les ressources BMW restent d'origine ;
+  le doublon dans Média et la proposition de placement dans ConnectedDrive sont décrits dans la compatibilité.
+  Essayé le 12 novembre 2026 sur le même G01 et la même base : appui, arrêt/reconnexion et NAV confirmés.
+  Portage actuel vérifié sur PC ; protections d'appel/marche arrière et longue durée restent à valider en voiture.
 
 ## [0.12.0-rc.6] - 2026-11-12 · voiture
 
