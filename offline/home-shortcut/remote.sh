@@ -231,6 +231,8 @@ prepare)
     ;;
 install|restore|restore-nav)
     idle; verify_backup
+    nav_was_enabled=0
+    if [ -f "$DATA/nav-shortcut" ]; then nav_was_enabled=1; fi
     rm -f "$DATA/home-shortcut" "$DATA/home-shortcut-probe" "$DATA/nav-shortcut"
     sleep 3
     if pidof nav-shortcut >/dev/null 2>&1; then die 'NAV_READER_STILL_RUNNING: run 05-disable and collect logs'; fi
@@ -299,7 +301,9 @@ install|restore|restore-nav)
     if [ "$MODE" = install ] || [ "$MODE" = restore-nav ]; then mv -f "$helper_tmp" "$HELPER"; else rm -f "$HELPER"; fi
     mv -f "$temporary" "$PLUGIN"
     rm -f "$DATA/home-shortcut" "$DATA/home-shortcut-probe" "$DATA/nav-shortcut"
-    if [ "$MODE" = install ]; then touch "$DATA/maintenance";
+    if [ "$MODE" = install ]; then
+        touch "$DATA/maintenance"
+        if [ "$nav_was_enabled" = 1 ]; then touch "$DATA/nav-shortcut"; fi
     elif [ "$MODE" = restore-nav ]; then touch "$DATA/maintenance" "$DATA/nav-shortcut";
     else restore_flags; fi
     [ "$(sha "$PLUGIN")" = "$expected" ] || die 'Installed readback failed'

@@ -193,6 +193,7 @@ class InstallerTests(unittest.TestCase):
     def test_upgrade_installed_v4(self):
         plugin = self.root / PLUGIN
         plugin.write_bytes(b"installed-owned-v4")
+        (self.root / "var/local/data/AA/nav-shortcut").touch()
         (self.kit / "allowed/upstream-0.12.upgrade").write_text(sha(plugin) + "\n")
         files = [
             str(p.relative_to(self.kit))
@@ -203,6 +204,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.run_step("prepare"), 0, self.output)
         self.assertEqual(self.run_step("install"), 0, self.output)
         self.assertEqual(plugin.read_bytes(), b"prototype-plugin")
+        self.assertTrue((self.root / "var/local/data/AA/nav-shortcut").is_file())
 
     def test_bad_payload_refused(self):
         (self.kit / "payload/0.12.so").write_bytes(b"bad-payload")

@@ -11,6 +11,7 @@ QEMU avec les bibliothèques de la voiture).
 - Essai v4 : chargement et NAV confirmés, publication d'accueil refusée avant modification du menu.
   v5 résout les fonctions via le handle de libhmicom, pour éviter les adresses PLT canoniques de HmiMain3D.
   Le proc unit vient du CHmiGenMessenger vérifié de l'adapter, et non du champ d'un autre sous-objet.
+  Une mise à jour préserve désormais le NAV déjà activé.
   Les contrôles du Build ID, des adresses et des vtables restent obligatoires. Essai du bouton encore en cours.
 
 - Prototype accueil v4 : entrée propre `0x7ff1` dans le provider state 1, opérations routées par
