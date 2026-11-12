@@ -2,12 +2,40 @@
 
 Étude du 10 novembre et prototype du 11 novembre 2026, branche `feat/idrive-home-shortcut`.
 **NAV, flèches et maintien USB en arrière-plan confirmés le 12 novembre 2026.
-Le bouton dans le slot natif CarPlay n'est pas réalisé. Le chemin de tuile séparée a été supprimé.**
+Le chemin de tuile séparée a été supprimé. Le nouveau provider CarLife est un prototype PC, pas encore essayé sur HU.**
 
 Le kit autonome pour la base officielle **0.12.0-rc.2** est décrit pas à pas dans
 [README russe hors ligne](../offline/home-shortcut/README-RU.txt). Il inclut sauvegarde Mac/HU,
 contrôles SHA-256, journaux, reprise de lecture après perte SSH et restauration. Les commandes
 `touch` seules ne remplacent ni l’installation du nouveau plugin ni le redémarrage complet du HU.
+
+## Nouveau chemin natif CarLife — prototype PC du 12 novembre
+
+[Issue #55](https://github.com/Sq00ky/Supra-iDrive6-Android-Auto/issues/55) décrit le mécanisme trouvé par
+RRudkinp : déclarer le device MOST 0x2471 (FB 0x24, instance 0x71) afin que HMI expose son propre slot CarLife.
+L'implémentation autonome et le [protocole documenté](https://github.com/deathwalker80/nbt-aa-tile/blob/e2821cc440920034ce9a2b170d98ca4880621e37/docs/protocol.md)
+de deathwalker80 ont servi de référence ; aucun binaire ou script QNX téléchargé n'est exécuté.
+Notre code Linux utilise `libvmostclient`, indépendamment du transport DSI QNX. Un iPhone n'est pas requis.
+
+- `carlife-shortcut` active le provider dans le worker NAV isolé. Désactivé par défaut, séparément du flag NAV.
+- Avant enregistrement : contrôle de l'API, interrogation du slot, refus s'il est occupé ou si l'interrogation échoue.
+- HMI fournit son adresse dans l'abonnement Set 0x001 (`01 addrBE functionBE`). Aucune adresse HMI devinée.
+- Réponse CF1 Status : 0 visible, 1 caché. Seule une session connectée avec PID vivant et sans STOP est visible.
+  Aucun autre état CarLife n'est publié. Les abonnements inconnus reçoivent l'erreur standard 20 10 functionBE.
+- Set CE8, 1 octet : HOME sur le socket privé vers notre plugin. Le thread HMI appelle Open AA avec les mêmes
+  gardes que le menu (session connectée, arrêt, appel, marche arrière), sans lancement d'une nouvelle session.
+- Retrait du flag ou SIGTERM : masquage puis désenregistrement de notre seul provider ; NAV reste indépendant.
+- Aucun changement du text.db, des images, du codage ni des services BMW. Le premier essai garde le nom et l'icône
+  CarLife / « n. t. a. (ASIA) ». La position exacte, l'éventuelle dépendance au codage et l'appui restent à vérifier.
+
+Le callback 146 `CHmiCarLifeManagerClient::onCarLifeAppStateChanged` à 0x025f5c60 confirme statiquement l'inversion
+0/1 vers la disponibilité. L'API locale de `libvmostclient.so.1.6.0` a été inspectée ; son SHA-256 attendu est
+3f21df3319e5a4f5ad4e79fbc89f77b797f2dd4c724270a50036ddbede2d7d7c.
+Le kit refuse l'activation si la bibliothèque du HU diffère. Ce contrôle n'a pas encore été fait en voiture,
+la liaison ENET ayant été débranchée avant cette étape. Aucune réussite NBT Evo ne prouve le fonctionnement EntryNav2.
+
+Tests courts : protocole et état avec ASan/UBSan sur PC ; worker ARM sous QEMU avec faux serveur MOST,
+appui HOME distinct de NAV, déconnexion, refus d'un slot occupé et nettoyage sur SIGTERM. Pas de test longue durée.
 
 ## Essai sur le HU 146 — 12 novembre 2026
 

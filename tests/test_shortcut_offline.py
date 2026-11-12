@@ -47,6 +47,7 @@ def fixture(root, prefix=None):
     (kit / "payload/0.12.so").write_bytes(b"prototype-plugin")
     (kit / "payload/original-0.12.so").write_bytes(original.read_bytes())
     (kit / "payload/nav-shortcut").write_bytes(b"prototype-nav-reader")
+    (kit / "payload/previous-nav-shortcut").write_bytes(b"tested-nav-reader")
     (kit / "allowed/upstream-0.12.sha256").write_text(
         manifest(root, [PLUGIN, "opt/aa/entry-aad", "opt/aa/aa-supervisor"])
     )
@@ -66,6 +67,7 @@ def fixture(root, prefix=None):
     source = source.replace("LD_TRACE_LOADED_OBJECTS=1 LD_WARN=yes LD_BIND_NOW=yes", "SHORTCUT_MOCK_LOADER=1")
     source = source.replace('"/$relative"', '"' + prefix + '/$relative"')
     source = source.replace('"$KIT/firmware.sha256" /', '"$KIT/firmware.sha256" "' + prefix + '"')
+    source = source.replace('"$KIT/vmost.sha256" /', '"$KIT/vmost.sha256" "' + prefix + '"')
     # KIT is physically beneath the fixture's RAM path. No production checks are skipped.
     (kit / "remote.sh").write_text(source)
     (root / "var/local/data/AA/updates").mkdir()
@@ -203,6 +205,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.run_step("restore-nav"), 0, self.output)
         self.assertEqual((self.root / PLUGIN).read_bytes(), b"verified-nav-v3")
         self.assertTrue((self.root / Path(PLUGIN).parent / "nav-shortcut").is_file())
+        self.assertEqual((self.root / Path(PLUGIN).parent / "nav-shortcut").read_bytes(), b"tested-nav-reader")
         self.assertTrue((self.root / "var/local/data/AA/nav-shortcut").is_file())
         self.assertEqual(service.read_bytes(), b"verified-kombi-service")
         self.assertIn("ext4 ro,", (self.root / "proc/mounts").read_text())
@@ -211,7 +214,10 @@ class InstallerTests(unittest.TestCase):
         plugin = self.root / PLUGIN
         plugin.write_bytes(b"installed-owned-v4")
         (self.root / "var/local/data/AA/nav-shortcut").touch()
-        (self.kit / "allowed/upstream-0.12.upgrade").write_text(sha(plugin) + "\n")
+        (self.kit / "allowed/upstream-0.12.upgrade").write_text("0" * 64 + "\n" + sha(plugin) + "\n")
+        helper = self.root / Path(PLUGIN).parent / "nav-shortcut"
+        helper.write_bytes(b"tested-nav-reader")
+        (self.kit / "allowed/helpers").write_text(sha(helper) + "\n")
         files = [
             str(p.relative_to(self.kit))
             for p in sorted(self.kit.rglob("*"))
@@ -221,6 +227,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.run_step("prepare"), 0, self.output)
         self.assertEqual(self.run_step("install"), 0, self.output)
         self.assertEqual(plugin.read_bytes(), b"prototype-plugin")
+        self.assertEqual(helper.read_bytes(), b"prototype-nav-reader")
         self.assertTrue((self.root / "var/local/data/AA/nav-shortcut").is_file())
 
     def test_combined_service_install_and_restore(self):
@@ -251,15 +258,50 @@ class InstallerTests(unittest.TestCase):
 
     def test_disable_collect_work_with_root_rw(self):
         data = self.root / "var/local/data/AA"
-        for flag in ["home-shortcut", "home-shortcut-probe", "nav-shortcut"]:
+        for flag in ["home-shortcut", "home-shortcut-probe", "nav-shortcut", "carlife-shortcut"]:
             (data / flag).touch()
         mounts = self.root / "proc/mounts"
         mounts.write_text(mounts.read_text().replace("ext4 ro,", "ext4 rw,"))
         self.assertEqual(self.run_step("disable"), 0, self.output)
         self.assertFalse((data / "nav-shortcut").exists())
         self.assertFalse((data / "home-shortcut").exists())
+        self.assertFalse((data / "carlife-shortcut").exists())
         self.assertEqual(self.run_step("collect"), 0, self.output)
         self.assertIn("ROOT=READ_WRITE", self.output)
+
+    def test_disable_carlife_keeps_nav(self):
+        data = self.root / "var/local/data/AA"
+        (data / "nav-shortcut").touch()
+        (data / "carlife-shortcut").touch()
+        self.assertEqual(self.run_step("carlife-disable"), 0, self.output)
+        self.assertFalse((data / "carlife-shortcut").exists())
+        self.assertTrue((data / "nav-shortcut").exists())
+        self.original()
+
+    def test_carlife_activation_refuses_unknown_vmost(self):
+        plugin = self.root / PLUGIN
+        plugin.write_bytes((self.kit / "payload/0.12.so").read_bytes())
+        helper = plugin.parent / "nav-shortcut"
+        helper.write_bytes((self.kit / "payload/nav-shortcut").read_bytes())
+        helper.chmod(0o755)
+        (self.root / "proc/42").mkdir()
+        (self.root / "proc/42/maps").write_text(f"0000-1000 r-xp 0000 00:00 {plugin.stat().st_ino} {plugin}\n")
+        (self.root / "tmp/entry-aad-state").write_text(f"connected {os.getpid()} 0\n")
+        (self.root / "mock-bin/pidof").write_text('#!/bin/sh\n[ "$1" = HmiMain3D ] || exit 1\necho 42\n')
+        stat = self.root / "mock-bin/stat"
+        stat.write_text(f"#!/bin/sh\necho {plugin.stat().st_ino}\n")
+        stat.chmod(0o755)
+        (self.kit / "vmost.sha256").write_text("0" * 64 + "  lib/firmware\n")
+        files = [
+            str(p.relative_to(self.kit))
+            for p in sorted(self.kit.rglob("*"))
+            if p.name != "KIT_SHA256SUMS" and p.is_file()
+        ]
+        (self.kit / "KIT_SHA256SUMS").write_text(manifest(self.kit, files))
+        self.assertNotEqual(self.run_step("carlife-enable"), 0)
+        self.assertIn("UNKNOWN_VMOST_ABI", self.output)
+        self.assertFalse((self.root / "var/local/data/AA/carlife-shortcut").exists())
+        self.assertIn("ext4 ro,", (self.root / "proc/mounts").read_text())
 
 
 if __name__ == "__main__":

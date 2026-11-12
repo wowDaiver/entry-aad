@@ -191,6 +191,8 @@ def main():
             "restore-nav",
             "service-install",
             "service-restore",
+            "carlife-enable",
+            "carlife-disable",
         ],
     )
     parser.add_argument("host", nargs="?", default="169.254.1.0")

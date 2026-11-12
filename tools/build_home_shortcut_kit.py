@@ -24,7 +24,7 @@ FILES = ["opt/aa/entry-aad", "opt/aa/aa-supervisor"] + [
         "EntryAad_ALL_Texts.zip",
     ]
 ]
-ID = "entry-aad-combined-20261112-v2"
+ID = "entry-aad-combined-20261112-v3-carlife"
 
 
 def sha(path):
@@ -62,7 +62,7 @@ def archive_files(path, expected):
 def build_012(build):
     source = build / "source-0.12"
     source.mkdir()
-    names = [Path(n) for n in git("ls-files").decode().splitlines()]
+    names = [Path(n) for n in git("ls-files", "--cached", "--others", "--exclude-standard").decode().splitlines()]
     for name in names:
         dest = source / name
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -93,7 +93,7 @@ def build_012(build):
 
 
 def main():
-    build = ROOT / "artifacts/combined-20261112-build-v2"
+    build = ROOT / "artifacts/combined-20261112-build-v3-carlife"
     require(not build.exists(), "Build directory already exists; preserve its evidence or use a new clean worktree")
     build.mkdir(parents=True)
     new = archive_files(
@@ -101,6 +101,10 @@ def main():
         "5721f3cfa7dd163be3c10c26db4a3e3fdbea1277a5ee6f9bf00a5bc9cabf0e05",
     )
     new_binary, worker, service = build_012(build)
+    require(
+        sha(service) == "2ee9ff034217dc1750e6faa6329653dbd9cb0e5e60fdd8a00aed15fc7c6161bb",
+        "Combined arrows/background service changed unexpectedly",
+    )
     dist = ROOT / "artifacts" / ID
     require(not dist.exists(), "Distribution already exists")
     dist.mkdir()
@@ -126,12 +130,21 @@ def main():
     )
     shutil.copy2(previous, kit / "payload/previous-0.12.so")
     previous_worker = previous.parent / "nav-shortcut"
-    require(sha(worker) == sha(previous_worker), "NAV worker changed; preserve the tested vehicle binary")
+    require(
+        sha(previous_worker) == "042f0c7f5e4b931d637d5312ea2b79103a888b36ce1d30b0a37534982b47bd5e",
+        "Tested NAV rollback worker changed",
+    )
+    shutil.copy2(previous_worker, kit / "payload/previous-nav-shortcut")
+    (kit / "allowed/helpers").write_text(sha(worker) + "\n" + sha(previous_worker) + "\n")
+    (kit / "vmost.sha256").write_text(
+        "3f21df3319e5a4f5ad4e79fbc89f77b797f2dd4c724270a50036ddbede2d7d7c  " "usr/local/lib/libvmostclient.so.1.6.0\n"
+    )
     (kit / "allowed/upstream-0.12.previous").write_text(sha(previous) + "\n")
     (kit / "payload/original-0.12.so").write_bytes(new[PLUGIN])
     # Exact v4 candidate already installed during the main-menu trial; rollback remains the tested v3.
     (kit / "allowed/upstream-0.12.upgrade").write_text(
         "6156b4d3bd87dd6465193d59fe3d64b531e1f248f8b5adb49a7e6ff2829f1802\n"
+        "06acec9a1ba21890e01b48e7f0ddae3e594c87012d8f8b47b1b1d82213558194\n"
     )
     # Exact already-tested single-maneuver service; only accept its hash, never ship or replace it.
     (kit / "allowed/upstream-0.12.service").write_text(
@@ -173,6 +186,8 @@ def main():
         "restore-nav",
         "service-install",
         "service-restore",
+        "carlife-enable",
+        "carlife-disable",
     ]
     for index, action in enumerate(actions):
         wrapper = dist / (f"{index:02d}-" + ("local-check" if action == "local" else action) + ".sh")
@@ -187,7 +202,12 @@ def main():
         "prototype_source": git("rev-parse", "HEAD").decode().strip(),
         "payload": {p.name: sha(p) for p in sorted((kit / "payload").iterdir())},
         "source_sha256": json.loads((build / "source-sha256.json").read_text()),
-        "scope": "combined 2026-11-12: single-maneuver arrows, NAV, native home prototype and USB background idle; no resource update",
+        "scope": (
+            "combined 2026-11-12: arrows, NAV, USB background unchanged; "
+            "opt-in native CarLife provider; no BMW resource update"
+        ),
+        "carlife_status": "offline prototype only; no live HU registration or button verified",
+        "protocol_source": "https://github.com/Sq00ky/Supra-iDrive6-Android-Auto/issues/55",
     }
     (dist / "BUILD-INFO.json").write_text(json.dumps(metadata, indent=2) + "\n")
     (dist / "SHA256SUMS").write_text(

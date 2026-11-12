@@ -23,6 +23,7 @@ constexpr char kEntryDirect[] = "/var/local/data/AA/entry-direct";    // present
 constexpr char kHomeShortcut[] = "/var/local/data/AA/home-shortcut";  // opt-in: experimental 146 home shortcut
 constexpr char kHomeShortcutProbe[] = "/var/local/data/AA/home-shortcut-probe";  // native entry query only
 constexpr char kNavShortcut[] = "/var/local/data/AA/nav-shortcut";               // opt-in: NAV returns to connected AA
+constexpr char kCarLifeShortcut[] = "/var/local/data/AA/carlife-shortcut";       // opt-in: native CarLife home slot
 constexpr char kNavShortcutWorker[] = "/opt/hmi/data/ro/Plugins/EntryAad/nav-shortcut";
 constexpr char kNavShortcutLog[] = "/tmp/entry-aad-nav.log";
 constexpr char kMaintenance[] = "/var/local/data/AA/maintenance";  // present: the app and the service keep logs

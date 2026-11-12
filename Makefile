@@ -98,8 +98,9 @@ hmiapp/libEntryAad.so: $(HMI_OBJ)
 
 # Read-only diagnostics, run by hand on the car; neither is part of a release.
 nav-worker: hmiapp/nav-shortcut
-hmiapp/nav-shortcut: hmiapp/nav_worker.cpp hmiapp/nav_key.hpp platform/vmost_client.cpp platform/vmost_client.hpp
-	$(CXX) $(CXXFLAGS) hmiapp/nav_worker.cpp platform/vmost_client.cpp -o $@ $(LDSHLIB) -ldl
+hmiapp/nav-shortcut: hmiapp/nav_worker.cpp hmiapp/nav_key.hpp hmiapp/carlife_provider.cpp \
+                    hmiapp/carlife_provider.hpp hmiapp/carlife_protocol.hpp platform/vmost_client.cpp platform/vmost_client.hpp
+	$(CXX) $(CXXFLAGS) hmiapp/nav_worker.cpp hmiapp/carlife_provider.cpp platform/vmost_client.cpp -o $@ $(LDSHLIB) -ldl
 
 dev-tools: evo-check evo-capture
 evo-check: $(CHECK_OBJ)
@@ -150,6 +151,9 @@ test-host: test-parsers test-spp-host test-kombi-host test-gps-host test-capture
 	./tests/test-home-shortcut
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_nav_shortcut.cpp hmiapp/nav_shortcut.cpp -ldl -o tests/test-nav-shortcut
 	./tests/test-nav-shortcut
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_carlife_shortcut.cpp hmiapp/carlife_provider.cpp platform/vmost_client.cpp \
+	    hmiapp/nav_shortcut.cpp -ldl -o tests/test-carlife-shortcut
+	./tests/test-carlife-shortcut
 	python3 tests/test_shortcut_offline.py
 	python3 tests/test_shortcut_host.py
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_evo_elf.cpp -o tests/test-evo-elf

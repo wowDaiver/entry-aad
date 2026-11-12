@@ -38,7 +38,7 @@ mount_row() {
 root_ro() { mount_row / | awk '{n=split($4,a,",");for(i=1;i<=n;i++)if(a[i]=="ro")exit 0;exit 1}'; }
 identity() { mount_row / | awk '{print $1 " " $3}'; }
 flags_safe() {
-    for flag in home-shortcut home-shortcut-probe nav-shortcut maintenance app-guard app.disable; do
+    for flag in home-shortcut home-shortcut-probe nav-shortcut carlife-shortcut maintenance app-guard app.disable; do
         [ ! -L "$DATA/$flag" ] || die "Setting is a symlink: $flag"
         [ ! -e "$DATA/$flag" ] || regular "$DATA/$flag" || die "Setting is not a file: $flag"
     done
@@ -62,7 +62,7 @@ profile() {
                 [ "$actual" = "$(cat "$KIT/allowed/$name.previous")" ]; then
                 :
             elif [ "/$relative" = "$PLUGIN" ] && regular "$KIT/allowed/$name.upgrade" &&
-                [ "$actual" = "$(cat "$KIT/allowed/$name.upgrade")" ]; then
+                grep -qx "$actual" "$KIT/allowed/$name.upgrade"; then
                 :
             elif [ "/$relative" = /opt/aa/entry-aad ] && regular "$KIT/allowed/$name.service" &&
                 [ "$actual" = "$(cat "$KIT/allowed/$name.service")" ]; then
@@ -92,7 +92,12 @@ preflight() {
     [ -d "$DATA" ] && [ ! -L "$DATA" ] || die 'AA data directory missing or symlinked'
     flags_safe
     if [ -e "$HELPER" ] || [ -L "$HELPER" ]; then
-        regular "$HELPER" && [ "$(sha "$HELPER")" = "$(sha "$KIT/payload/nav-shortcut")" ] || die 'UNKNOWN_NAV_HELPER: nothing overwritten'
+        regular "$HELPER" || die 'UNKNOWN_NAV_HELPER: nothing overwritten'
+        helper_hash=$(sha "$HELPER")
+        if [ "$helper_hash" != "$(sha "$KIT/payload/nav-shortcut")" ]; then
+            regular "$KIT/allowed/helpers" && grep -qx "$helper_hash" "$KIT/allowed/helpers" ||
+                die 'UNKNOWN_NAV_HELPER: nothing overwritten'
+        fi
     fi
     selected=$(profile)
     candidate=$(cat "$KIT/allowed/$selected.candidate")
@@ -120,7 +125,7 @@ save_flags() {
     done
 }
 restore_flags() {
-    rm -f "$DATA/home-shortcut" "$DATA/home-shortcut-probe" "$DATA/nav-shortcut"
+    rm -f "$DATA/home-shortcut" "$DATA/home-shortcut-probe" "$DATA/nav-shortcut" "$DATA/carlife-shortcut"
     for flag in maintenance app-guard app.disable; do
         if [ -f "$BACKUP/$flag" ]; then cp -p "$BACKUP/$flag" "$DATA/$flag"; else rm -f "$DATA/$flag"; fi
     done
@@ -169,16 +174,23 @@ probe() {
     echo NATIVE_SLOT_PROBE_COMPLETED_NO_MENU_CHANGE
 }
 
-if [ "$MODE" = collect ] || [ "$MODE" = disable ] || [ "$MODE" = nav-disable ] || [ "$MODE" = status ]; then
+if [ "$MODE" = collect ] || [ "$MODE" = disable ] || [ "$MODE" = nav-disable ] || [ "$MODE" = status ] || [ "$MODE" = carlife-disable ]; then
     verify "$KIT/KIT_SHA256SUMS" "$KIT" || die 'Kit checksum mismatch'
     mkdir -p "$KIT/reports"
-    if [ "$MODE" = disable ] || [ "$MODE" = nav-disable ]; then
+    if [ "$MODE" = carlife-disable ]; then
+        flags_safe
+        rm -f "$DATA/carlife-shortcut"
+        sleep 2
+        echo CARLIFE_FLAG_OFF_NAV_UNCHANGED_CHECK_HIDDEN_AND_DEREGISTRATION_IN_LOG
+        if regular /tmp/entry-aad-nav.log; then tail -n 30 /tmp/entry-aad-nav.log; fi
+    elif [ "$MODE" = disable ] || [ "$MODE" = nav-disable ]; then
         flags_safe
         if [ "$MODE" = nav-disable ]; then rm -f "$DATA/nav-shortcut";
-        else rm -f "$DATA/home-shortcut" "$DATA/home-shortcut-probe" "$DATA/nav-shortcut"; fi
+        else rm -f "$DATA/home-shortcut" "$DATA/home-shortcut-probe" "$DATA/nav-shortcut" "$DATA/carlife-shortcut"; fi
         sleep 3
-        if pidof nav-shortcut >/dev/null 2>&1; then die 'NAV_READER_STILL_RUNNING: collect logs before continuing'; fi
-        echo SHORTCUTS_DISABLED_NATIVE_ACTIONS_RESTORED
+        if [ ! -f "$DATA/carlife-shortcut" ] && pidof nav-shortcut >/dev/null 2>&1; then die 'NAV_READER_STILL_RUNNING: collect logs before continuing'; fi
+        if [ "$MODE" = nav-disable ]; then echo NAV_FLAG_OFF_CARLIFE_UNCHANGED;
+        else echo SHORTCUTS_DISABLED_NATIVE_ACTIONS_RESTORED; fi
     else
         for file in app.log app.old.log app-guard; do
             if regular "$DATA/$file"; then cp "$DATA/$file" "$KIT/reports/$file"; fi
@@ -198,7 +210,7 @@ if [ "$MODE" = collect ] || [ "$MODE" = disable ] || [ "$MODE" = nav-disable ] |
             echo '=== CURRENT STATUS ==='
             date
             if root_ro; then echo ROOT=READ_ONLY; else echo ROOT=READ_WRITE; fi
-            for flag in maintenance home-shortcut home-shortcut-probe nav-shortcut app.disable; do
+            for flag in maintenance home-shortcut home-shortcut-probe nav-shortcut carlife-shortcut app.disable; do
                 if [ -e "$DATA/$flag" ]; then echo "$flag=ON"; else echo "$flag=OFF"; fi
             done
             printf 'AA_STATE='; cat /tmp/entry-aad-state 2>/dev/null || echo unavailable
@@ -240,15 +252,18 @@ install|restore|restore-nav)
     idle; verify_backup
     nav_was_enabled=0
     if [ -f "$DATA/nav-shortcut" ]; then nav_was_enabled=1; fi
-    rm -f "$DATA/home-shortcut" "$DATA/home-shortcut-probe" "$DATA/nav-shortcut"
+    rm -f "$DATA/home-shortcut" "$DATA/home-shortcut-probe" "$DATA/nav-shortcut" "$DATA/carlife-shortcut"
     sleep 3
     if pidof nav-shortcut >/dev/null 2>&1; then die 'NAV_READER_STILL_RUNNING: run 05-disable and collect logs'; fi
+    helper_source=$KIT/payload/nav-shortcut
     if [ "$MODE" = install ]; then loader_check; source=$KIT/payload/$candidate.so; expected=$candidate_hash;
     elif [ "$MODE" = restore-nav ]; then
         source=$KIT/payload/previous-$candidate.so
         regular "$source" || die 'PREVIOUS_NAV_PLUGIN_MISSING'
         expected=$(cat "$KIT/allowed/$selected.previous")
         [ "$(sha "$source")" = "$expected" ] || die 'Previous NAV plugin checksum mismatch'
+        helper_source=$KIT/payload/previous-nav-shortcut
+        regular "$helper_source" || die 'PREVIOUS_NAV_HELPER_MISSING'
     else source=$BACKUP/original.so; expected=$original_hash; fi
     [ "$(df -k / | awk 'END{print $4}')" -ge 2048 ] || die 'Less than 2 MiB free on root'
     root_flags=$(mount_row / | awk '{print $4}')
@@ -299,15 +314,15 @@ install|restore|restore-nav)
     # Keep the replacement inode too, so automatic/manual restoration does not orphan a mapped candidate.
     ln "$temporary" "$new_pin"
     if [ "$MODE" = install ] || [ "$MODE" = restore-nav ]; then
-        cp -p "$KIT/payload/nav-shortcut" "$helper_tmp"
+        cp -p "$helper_source" "$helper_tmp"
         chmod 755 "$helper_tmp"
-        [ "$(sha "$helper_tmp")" = "$(sha "$KIT/payload/nav-shortcut")" ] || die 'NAV staging readback failed'
+        [ "$(sha "$helper_tmp")" = "$(sha "$helper_source")" ] || die 'NAV staging readback failed'
         ln "$helper_tmp" "$new_pin-nav"
     fi
     published=1
     if [ "$MODE" = install ] || [ "$MODE" = restore-nav ]; then mv -f "$helper_tmp" "$HELPER"; else rm -f "$HELPER"; fi
     mv -f "$temporary" "$PLUGIN"
-    rm -f "$DATA/home-shortcut" "$DATA/home-shortcut-probe" "$DATA/nav-shortcut"
+    rm -f "$DATA/home-shortcut" "$DATA/home-shortcut-probe" "$DATA/nav-shortcut" "$DATA/carlife-shortcut"
     if [ "$MODE" = install ]; then
         touch "$DATA/maintenance"
         if [ "$nav_was_enabled" = 1 ]; then touch "$DATA/nav-shortcut"; fi
@@ -315,7 +330,7 @@ install|restore|restore-nav)
     else restore_flags; fi
     [ "$(sha "$PLUGIN")" = "$expected" ] || die 'Installed readback failed'
     if [ "$MODE" = install ] || [ "$MODE" = restore-nav ]; then
-        [ "$(sha "$HELPER")" = "$(sha "$KIT/payload/nav-shortcut")" ] || die 'Installed NAV reader readback failed'
+        [ "$(sha "$HELPER")" = "$(sha "$helper_source")" ] || die 'Installed NAV reader readback failed'
     else
         [ ! -e "$HELPER" ] || die 'NAV reader removal failed'
     fi
@@ -334,6 +349,11 @@ nav-enable)
     require_loaded
     connected
     [ -x "$HELPER" ] && [ "$(sha "$HELPER")" = "$(sha "$KIT/payload/nav-shortcut")" ] || die 'NAV_HELPER_NOT_INSTALLED'
+    if [ -f "$DATA/carlife-shortcut" ] && pidof nav-shortcut >/dev/null 2>&1; then
+        touch "$DATA/nav-shortcut"
+        echo NAV_ENABLED_EXISTING_SHARED_WORKER_CHECK_MENU_THEN_NAV
+        exit 0
+    fi
     touch "$DATA/maintenance"
     rm -f "$DATA/nav-shortcut"
     sleep 3
@@ -348,6 +368,28 @@ nav-enable)
         die 'NAV_ENABLE_FAILED_FLAG_REMOVED: collect logs; native NAV retained'
     fi
     echo NAV_ENABLED_TEST_MENU_THEN_NAV_WITH_CONNECTED_AA
+    ;;
+carlife-enable)
+    require_loaded
+    connected
+    verify "$KIT/vmost.sha256" / || die 'UNKNOWN_VMOST_ABI: no provider registered; obtain matching local ABI evidence first'
+    [ -x "$HELPER" ] && [ "$(sha "$HELPER")" = "$(sha "$KIT/payload/nav-shortcut")" ] || die 'CARLIFE_WORKER_NOT_INSTALLED'
+    if [ -f "$DATA/carlife-shortcut" ]; then
+        echo CARLIFE_FLAG_ALREADY_ON_COLLECT_CURRENT_STATUS_NO_NEW_REGISTRATION_CLAIMED
+        exit 0
+    fi
+    lines=0
+    if pidof nav-shortcut >/dev/null 2>&1 && regular /tmp/entry-aad-nav.log; then lines=$(wc -l </tmp/entry-aad-nav.log); fi
+    touch "$DATA/maintenance" "$DATA/carlife-shortcut"
+    sleep 3
+    [ -f /tmp/entry-aad-nav.log ] || { rm -f "$DATA/carlife-shortcut"; die 'NO_WORKER_LOG_FLAG_REMOVED'; }
+    tail -n "+$((lines + 1))" /tmp/entry-aad-nav.log >"$KIT/reports/carlife-enable.log"
+    cat "$KIT/reports/carlife-enable.log"
+    if ! pidof nav-shortcut >/dev/null 2>&1 || ! grep -q 'provider FB 24.71 registration=0' "$KIT/reports/carlife-enable.log"; then
+        rm -f "$DATA/carlife-shortcut"
+        die 'CARLIFE_REGISTRATION_NOT_CONFIRMED_FLAG_REMOVED: collect logs; NAV retained'
+    fi
+    echo CARLIFE_PROVIDER_REGISTERED_NOT_VISUAL_PROOF_CHECK_NATIVE_HOME_SLOT_AND_PRESS
     ;;
 *) die 'Unknown action';;
 esac

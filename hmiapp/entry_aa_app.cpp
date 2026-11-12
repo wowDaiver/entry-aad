@@ -321,13 +321,18 @@ void statusRun(void*) {
     if (pollHomeShortcut(readyToShow(d))) {
         openConnectedProjection("home shortcut");
     }
-    if (g_nav.poll(access(contract::kNavShortcut, F_OK) == 0, contract::kNavShortcutWorker, monoSeconds())) {
+    const bool navEnabled = access(contract::kNavShortcut, F_OK) == 0;
+    const bool carlifeEnabled = access(contract::kCarLifeShortcut, F_OK) == 0;
+    if (g_nav.poll(navEnabled || carlifeEnabled, contract::kNavShortcutWorker, monoSeconds()) && navEnabled) {
         // Existing 0.12 handles NAV while AA is visible. Here it only recalls an already connected session.
         if (navRecallAllowed(readServiceState(), stopInProgress(), callActive(), lastGear() == kReverseGear)) {
             openConnectedProjection("NAV shortcut");
         } else {
             alog("[NavShortcut] NAV ignored: AA visible, disconnected, stopping, call or reverse");
         }
+    }
+    if (g_nav.takeHomePress() && carlifeEnabled) {
+        openConnectedProjection("CarLife home shortcut");
     }
     // Menu: "Stop Android Auto" only while it runs; the call state is (re)sent when the phone connects.
     static int s_stopShown = -1;

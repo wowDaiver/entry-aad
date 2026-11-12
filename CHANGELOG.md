@@ -8,6 +8,13 @@ QEMU avec les bibliothèques de la voiture).
 
 ## [Non publié] · PC et essai NAV sur HU 146
 
+- Prototype PC du slot natif CarLife, d'après [issue #55](https://github.com/Sq00ky/Supra-iDrive6-Android-Auto/issues/55).
+  Opt-in `carlife-shortcut`, désactivé par défaut ; écritures MOST supplémentaires : enregistrement du provider
+  24.71, Status CF1 (0 visible / 1 caché), erreurs standard des abonnements inconnus, puis masquage et
+  désenregistrement à l'arrêt. Aucun fichier BMW, libellé ou icône modifié. Le worker NAV isolé relaie HOME au HMI,
+  qui partage Open AA et ses gardes (session connectée, Stop, appel, marche arrière). Refus si le slot est occupé.
+  Kit v3 en dossier, contrôle ABI vMOST avant activation, restauration du plugin ET du worker NAV v3 testés.
+  Tests ciblés uniquement ; apparition au bon emplacement et appui sur EntryNav2 non encore essayés en voiture.
 - Essai combiné du 12 novembre : l'utilisateur confirme AA conservé en arrière-plan BMW et flèches présentes.
   Le focus Media réel est 0x1daf. Le probe et la publication de 0x7ff1 passaient, mais aucun bouton au bon
   emplacement n'a été confirmé. Le modèle fourni vient d'une autre voiture ; l'utilisateur confirme le slot

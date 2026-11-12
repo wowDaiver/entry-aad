@@ -45,7 +45,14 @@ bool keepReaperResident() {
 }
 }  // namespace
 
-NavShortcut::NavShortcut() : pid_(0), socket_(-1), attempted_(false), ready_(false), started_(0), stopped_(0) {}
+NavShortcut::NavShortcut()
+    : pid_(0), socket_(-1), attempted_(false), ready_(false), homePressed_(false), started_(0), stopped_(0) {}
+
+bool NavShortcut::takeHomePress() {
+    const bool pressed = homePressed_;
+    homePressed_ = false;
+    return pressed;
+}
 
 void NavShortcut::stop(long now) {
     if (socket_ >= 0) {
@@ -53,6 +60,7 @@ void NavShortcut::stop(long now) {
         socket_ = -1;
     }
     ready_ = false;
+    homePressed_ = false;
     if (pid_ > 0 && !stopped_) {
         kill(pid_, SIGTERM);
         stopped_ = now;
@@ -145,6 +153,8 @@ bool NavShortcut::poll(bool enabled, const char* helper, long now) {
                 alog("[NavShortcut] READY: reader registered; NAV opens connected AA from iDrive");
             } else if (ready_ && count == 3 && !memcmp(message, "NAV", 3)) {
                 pressed = true;
+            } else if (ready_ && count == 4 && !memcmp(message, "HOME", 4)) {
+                homePressed_ = true;
             }
         }
     }
