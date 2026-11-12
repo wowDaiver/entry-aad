@@ -15,9 +15,12 @@ namespace contract {
 // ---- programs, on the system partition ----------------------------------------------------------------------------
 constexpr char kSupervisor[] = "/opt/aa/aa-supervisor";
 constexpr char kService[] = "/opt/aa/entry-aad";
+constexpr char kNavShortcutWorker[] = "/opt/hmi/data/ro/Plugins/EntryAad/nav-shortcut";
 
 // ---- settings and logs, on the data partition (kept across restarts) ----------------------------------------------
 constexpr char kDataDir[] = "/var/local/data/AA";
+constexpr char kNavShortcut[] = "/var/local/data/AA/nav-shortcut";  // opt-in: NAV recalls connected AA
+constexpr char kNavShortcutLog[] = "/tmp/entry-aad-nav.log";
 constexpr char kAutostart[] = "/var/local/data/AA/autostart";         // present: Android Auto starts with iDrive
 constexpr char kEntryDirect[] = "/var/local/data/AA/entry-direct";    // present: the iDrive row opens Android Auto
 constexpr char kMaintenance[] = "/var/local/data/AA/maintenance";     // present: the app and the service keep logs

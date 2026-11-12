@@ -8,6 +8,16 @@ QEMU avec les bibliothèques de la voiture).
 
 ## [Non publié]
 
+- Raccourci NAV facultatif (`nav-shortcut`) : depuis BMW, rappelle seulement une session AA
+  connectée et en arrière-plan. Sans AA, NAV reste BMW ; aucun démarrage AA demandé.
+  Appels, marche arrière et arrêt AA bloquent le rappel.
+- Lecteur séparé pour ne pas connecter le client vMOST global dans HmiMain3D. Nouveau trafic :
+  abonnement shadow E5.03 et Get en lecture seule C47/C4F ; aucun événement BMW supprimé.
+  Le lecteur est inclus dans la compilation HMI et l'archive d'installation.
+- Essai en voiture le 12 novembre 2026 sur G01 EntryNav2 002.146.002, base 0.12.0-rc.2 : retour
+  après MENU et reconnexion confirmé ; après Stop, NAV reste BMW. Portage actuel vérifié sur PC.
+  Appels, marche arrière et longue durée restent à valider en voiture.
+
 ## [0.12.0-rc.6] - 2026-11-12 · voiture
 
 Version candidate, **essayée en voiture** sur une BMW G20, en sans-fil : l'iDrive accepte la nouvelle appli, et

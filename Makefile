@@ -85,15 +85,19 @@ aa-supervisor: $(SUPERVISOR_OBJ)
 # iDrive PluginApp (installed in /opt/hmi/data/ro/Plugins/EntryAad, loaded by HmiMain3D at boot). Its objects are
 # position independent and hidden: HmiMain3D only looks up pluginAppInfo, the one symbol the library exports.
 HMI_SRC = hmiapp/entry_aa_app.cpp hmiapp/bmw_framework.cpp hmiapp/app_log.cpp hmiapp/app_guards.cpp \
-          hmiapp/service_link.cpp hmiapp/car_signals.cpp hmiapp/hold_machine.cpp
+          hmiapp/service_link.cpp hmiapp/car_signals.cpp hmiapp/hold_machine.cpp hmiapp/nav_shortcut.cpp
 HMI_OBJ = $(HMI_SRC:.cpp=.o)
 HMI_LIBDIRS = -L$(SYSROOT)/opt/hmi/lib -Wl,-rpath-link,$(SYSROOT)/opt/hmi/lib
-hmiapp: hmiapp/libEntryAad.so
+hmiapp: hmiapp/libEntryAad.so hmiapp/nav-shortcut
 $(HMI_OBJ): hmiapp/%.o: hmiapp/%.cpp
 	$(CXX) $(CXXFLAGS) -fPIC -fvisibility=hidden -fvisibility-inlines-hidden -MMD -MP -c $< -o $@
 hmiapp/libEntryAad.so: $(HMI_OBJ)
 	$(CXX) $(CXXFLAGS) -fPIC -shared -Wl,-soname,libEntryAad.so $^ -o $@ \
 	    $(LDSHLIB) $(HMI_LIBDIRS) -l:libAppFramework.A.so -l:libCoreFramework.A.so -lpthread -ldl
+
+# Isolated read-only controller listener; the HMI app recalls an existing AA session.
+hmiapp/nav-shortcut: hmiapp/nav_worker.cpp hmiapp/nav_key.hpp platform/vmost_client.cpp platform/vmost_client.hpp
+	$(CXX) $(CXXFLAGS) hmiapp/nav_worker.cpp platform/vmost_client.cpp -o $@ $(LDSHLIB) -ldl
 
 # Read-only diagnostics, run by hand on the car; neither is part of a release.
 dev-tools: evo-check evo-capture
@@ -140,7 +144,7 @@ tests/evo-check-host:
 	    platform/evo_process.cpp $(HOST_DBUS) -o $@
 
 test-host: test-parsers test-spp-host test-kombi-host test-gps-host test-capture-host test-usb-host \
-           tests/evo-check-host
+           tests/evo-check-host test-nav-host
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_evo_elf.cpp -o tests/test-evo-elf
 	if [ -f "$(SPP_FIXTURE_LIB)" ]; then ENTRY_AAD_FIXTURE_LIB="$(SPP_FIXTURE_LIB)" ./tests/test-evo-elf; else ./tests/test-evo-elf; fi
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_spp_snapshot.cpp platform/evo_spp_snapshot.cpp -o tests/test-spp-snapshot
@@ -203,6 +207,14 @@ test-parsers:
 test-spp-host: tests/evo-check-host
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_alps_spp.cpp platform/alps_spp.cpp platform/alps_spp_codec.cpp platform/evo_process.cpp $(HOST_DBUS) -o tests/test-alps-spp
 	env -u XDG_RUNTIME_DIR dbus-run-session -- sh -c 'DBUS_SYSTEM_BUS_ADDRESS="$$DBUS_SESSION_BUS_ADDRESS" ENTRY_AAD_TEST_BUS=1 ENTRY_AAD_DIAGNOSTIC=./tests/evo-check-host ./tests/test-alps-spp'
+
+# Linux also runs the real parent/helper handshake against a read-only fake vMOST provider.
+.PHONY: test-nav-host
+test-nav-host:
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_nav_shortcut.cpp hmiapp/nav_shortcut.cpp -ldl -o tests/test-nav-shortcut
+	$(HOST_CXX) $(HOST_FLAGS) hmiapp/nav_worker.cpp platform/vmost_client.cpp -ldl -o tests/nav-shortcut-worker
+	$(HOST_CXX) $(HOST_FLAGS) -fPIC -shared tests/fake_nav_vmost.cpp -o tests/libvmostclient.so.1
+	LD_LIBRARY_PATH="$(CURDIR)/tests:$${LD_LIBRARY_PATH}" ./tests/test-nav-shortcut "$(CURDIR)/tests/nav-shortcut-worker"
 
 test-kombi-host:
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_kombi_phone.cpp platform/kombi_phone.cpp -o tests/test-kombi-phone
@@ -329,7 +341,7 @@ test-wireless-lifecycle-arm-build: $(CORE_OBJ) $(LIFECYCLE_OBJ)
 
 clean:
 	rm -f $(ARM_OBJ) $(ARM_OBJ:.o=.d) $(HMI_OBJ) $(HMI_OBJ:.o=.d) entry-aad aa-supervisor evo-check evo-capture \
-	    hmiapp/libEntryAad.so hmiapp/EntryAad_ALL_Texts.zip hmiapp/EntryAad_ALL_Images.zip \
-	    tests/test-* tests/evo-check-host tests/*.so
+	    hmiapp/libEntryAad.so hmiapp/nav-shortcut hmiapp/EntryAad_ALL_Texts.zip hmiapp/EntryAad_ALL_Images.zip \
+	    tests/test-* tests/nav-shortcut-worker tests/evo-check-host tests/*.so tests/*.so.1
 
 -include $(ARM_OBJ:.o=.d) $(HMI_OBJ:.o=.d)

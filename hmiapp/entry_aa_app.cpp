@@ -38,7 +38,9 @@
 #include "car_signals.hpp"
 #include "hold_machine.hpp"
 #include "mono_clock.hpp"
+#include "nav_shortcut.hpp"
 #include "pending_restart.hpp"
+#include "projection_entry.hpp"
 #include "rhmi_ids.hpp"
 #include "service_link.hpp"
 #include "service_state.hpp"
@@ -179,6 +181,8 @@ void startServiceOrShow() {
     }
 }
 
+NavShortcut g_nav;
+
 bool onStartRow(void*, const bmw::Parcel&) {
     alog("menu: Start (raAction %u)", kActStart);
     if (stopInProgress()) {
@@ -300,6 +304,14 @@ void statusRun(void*) {
         g_shownText = want;
     }
     setConnectingAnimation(app, connecting);
+    if (g_nav.poll(access(contract::kNavShortcut, F_OK) == 0, contract::kNavShortcutWorker, monoSeconds())) {
+        // NAV inside AA is already handled by the service. Only recall a connected background session here.
+        if (navRecallAllowed(readServiceState(), stopInProgress(), callActive(), lastGear() == kReverseGear)) {
+            g_hold.showAndHold("NAV shortcut", monoSeconds());
+        } else {
+            alog("[NavShortcut] NAV ignored: AA visible, disconnected, stopping, call or reverse");
+        }
+    }
     // Menu: "Stop Android Auto" only while it runs; the call state is (re)sent when the phone connects.
     static int s_stopShown = -1;
     const int stopWanted = d.pid != 0 ? 1 : 0;
@@ -361,6 +373,7 @@ void appOnError(bmw::PluginApp*, unsigned code, const bmw::BasicString<char>& te
 
 void appOnFinalize(bmw::PluginApp* self) {
     alog("onFinalize");
+    g_nav.close();
     g_runApp = nullptr;
     self->onFinalize();
 }
@@ -389,6 +402,7 @@ void destroyApp(void* app) {
     if (!app) {
         return;
     }
+    g_nav.close();
     deletePluginApp(app);
     if (app == g_app) {
         g_app = nullptr;

@@ -98,3 +98,19 @@ cas, un redémarrage de l'iDrive rétablit le Bluetooth.
 | Wi-Fi indisponible | Le service s'arrête avec un message |
 
 Ces protections sont testées sur PC, jamais sur une autre voiture que celle de référence.
+
+## Rappel NAV
+
+Essai du 12 novembre 2026 sur G01 EntryNav2 `002.146.002` avec contrôleur avant CCS35up :
+NAV ramène AA connecté depuis le menu BMW, y compris après MENU et après une reconnexion.
+Après Stop AA, NAV conserve son action BMW et ne lance pas AA. L'utilisateur et les journaux
+confirment ces cas sur la base 0.12.0-rc.2 ; le portage sur la branche actuelle est testé sur PC.
+
+Le fichier `/var/local/data/AA/nav-shortcut` active cette fonction, désactivée par défaut.
+Seuls E5.03/C47 et C4F sont écoutés, dans un processus isolé ; l'état vMOST de HmiMain3D n'est
+pas touché. Un état initial déjà appuyé, le toucher, un maintien ou un statut dupliqué ne
+produisent pas de nouveau rappel. Le lecteur n'envoie que des Get en lecture seule.
+
+Appels, marche arrière, arrêt AA et session déjà visible bloquent le rappel dans les tests PC.
+Ces protections, les autres contrôleurs et la longue durée n'ont pas encore été essayés en voiture.
+Aucun raccourci d'accueil ni changement de délai USB ne fait partie de cette fonction.

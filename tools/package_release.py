@@ -18,6 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = "opt/hmi/data/ro/Plugins/EntryAad"
 PLUGIN_FILES = (
+    "nav-shortcut",
     "libEntryAad.so",
     "EntryAad.manifest",
     "EntryAad.xml",
@@ -25,7 +26,7 @@ PLUGIN_FILES = (
     "EntryAad_ALL_Images.zip",
 )
 PROGRAMS = ("entry-aad", "aa-supervisor")
-EXECUTABLES = {f"opt/aa/{name}" for name in PROGRAMS} | {f"{PLUGIN}/libEntryAad.so"}
+EXECUTABLES = {f"opt/aa/{name}" for name in PROGRAMS} | {f"{PLUGIN}/libEntryAad.so", f"{PLUGIN}/nav-shortcut"}
 
 
 def validated_programs() -> dict:
@@ -49,8 +50,9 @@ def release_files() -> dict:
         check=True,
     )
     files = {f"{PLUGIN}/{name}": (ROOT / "hmiapp" / name).read_bytes() for name in PLUGIN_FILES}
-    if not files[f"{PLUGIN}/libEntryAad.so"].startswith(b"\x7fELF"):
-        raise SystemExit("FAIL: hmiapp/libEntryAad.so is not an ARM build")
+    for name in ("libEntryAad.so", "nav-shortcut"):
+        if not files[f"{PLUGIN}/{name}"].startswith(b"\x7fELF"):
+            raise SystemExit(f"FAIL: hmiapp/{name} is not an ARM build")
     files.update(validated_programs())
     files["MD5SUMS"] = "".join(f"{md5(data).hexdigest()}  {name}\n" for name, data in sorted(files.items())).encode()
     files["LICENSE.md"] = (ROOT / "LICENSE.md").read_bytes()

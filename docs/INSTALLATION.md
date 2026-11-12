@@ -57,7 +57,7 @@ répète à blanc le démarrage d'Android Auto :
 
 ```sh
 L=/usr/local/lib:/opt/hmi/lib:/usr/lib:/lib
-for f in opt/aa/entry-aad opt/aa/aa-supervisor opt/hmi/data/ro/Plugins/EntryAad/libEntryAad.so; do
+for f in opt/aa/entry-aad opt/aa/aa-supervisor opt/hmi/data/ro/Plugins/EntryAad/libEntryAad.so opt/hmi/data/ro/Plugins/EntryAad/nav-shortcut; do
     LD_TRACE_LOADED_OBJECTS=1 LD_WARN=yes LD_BIND_NOW=yes LD_LIBRARY_PATH=$L /lib/ld-linux-armhf.so.3 ./$f 2>&1 |
         grep -E 'not found|undefined symbol|not defined in file'
 done
@@ -84,7 +84,8 @@ mkdir -p /opt/hmi/data/ro/Plugins/EntryAad /opt/aa
 rm -f /opt/hmi/data/ro/Plugins/EntryAad/* /opt/aa/*
 cp opt/hmi/data/ro/Plugins/EntryAad/* /opt/hmi/data/ro/Plugins/EntryAad/
 cp opt/aa/* /opt/aa/
-chmod 755 /opt/aa/entry-aad /opt/aa/aa-supervisor /opt/hmi/data/ro/Plugins/EntryAad/libEntryAad.so
+chmod 755 /opt/aa/entry-aad /opt/aa/aa-supervisor /opt/hmi/data/ro/Plugins/EntryAad/libEntryAad.so \
+    /opt/hmi/data/ro/Plugins/EntryAad/nav-shortcut
 touch /opt/aa/.installed-by-entryaad /opt/hmi/data/ro/Plugins/EntryAad/.installed-by-entryaad
 sync
 mount -o remount,ro /
@@ -119,6 +120,28 @@ voiture tout seul. La case *Démarrage automatique* du menu lance Android Auto a
 
 Android Auto peut aussi passer par un câble USB : cocher *Câble USB au lieu du sans-fil* dans le même menu, voir
 [USB](USB.md).
+
+## Rappeler Android Auto avec NAV (facultatif)
+
+Sur le contrôleur avant CCS35up essayé, NAV peut ramener une session AA déjà connectée depuis
+le menu BMW. Sans session connectée, NAV conserve son fonctionnement BMW ; aucun démarrage
+AA n'est demandé. Les appels, la marche arrière et l'arrêt AA bloquent ce rappel.
+
+Après l'installation, activer par SSH :
+
+```sh
+mkdir -p /var/local/data/AA && touch /var/local/data/AA/nav-shortcut
+```
+
+Pour désactiver, retirer ce fichier ; aucun redémarrage HMI n'est nécessaire :
+
+```sh
+rm -f /var/local/data/AA/nav-shortcut
+```
+
+Le lecteur isolé utilise `vmostFblockShadowRegister(E5.03)` et deux Get en lecture seule
+(`C47`, `C4F`) ; il ne supprime aucun événement BMW. Journal : `/tmp/entry-aad-nav.log`.
+Cette fonction ne modifie pas le menu d'accueil. Détails d'essai : [compatibilité](COMPATIBILITE.md#rappel-nav).
 
 ## Mettre à jour
 
