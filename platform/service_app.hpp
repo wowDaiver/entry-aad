@@ -10,7 +10,6 @@
 #define ENTRY_AAD_PLATFORM_SERVICE_APP_HPP
 
 #include <pthread.h>
-#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -54,8 +53,9 @@ public:
         bool idleForAdvert;   // nothing connected or being prepared: the advertisement may be refreshed
     };
 
-    // port: the TCP port told to the phone. quit: the main loop's flag, set by the "quit" command.
-    ServiceApp(uint16_t port, bool videoEnabled, volatile sig_atomic_t* quit);
+    // port: the TCP port told to the phone. quit: the main loop's flag, set by the "quit" command (control thread) and
+    // by the signal handler, read by the main loop and the vMOST thread: a lock-free atomic, not a volatile.
+    ServiceApp(uint16_t port, bool videoEnabled, std::atomic<int>* quit);
     ~ServiceApp();
 
     // ---- main loop ----
@@ -138,13 +138,16 @@ public:
     std::atomic<unsigned> videoFrames;  // counted on the session thread without mu
     bool wppReply, wppAccepted;
     bool projectionOverUsb;  // the last session came over USB (its loss is not the wireless loop's business)
-    unsigned lostWireless;   // wireless sessions ended without ByeBye
+    unsigned lostWireless;   // wireless sessions ended without ByeBye, and connections refused for 802.11n (#203)
+    unsigned htRebuilds;     // beacon rebuilds in a row for a phone on 802.11n; under connectMu
 
 private:
     // A phone connection, from the TCP listener or the USB loop: the video is made ready and the session starts.
     void startProjection(int fd, bool overUsb);
+    // True when the access point's beacon was just rebuilt because a station is on 802.11n: this connection is refused.
+    bool phoneMustRejoin();
 
-    volatile sig_atomic_t* quit_;
+    std::atomic<int>* quit_;
 };
 
 }  // namespace evo

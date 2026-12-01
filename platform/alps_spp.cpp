@@ -10,9 +10,11 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <climits>
 #include <cstring>
 
 #include "evo_log.hpp"
+#include "phone_audio_recall.hpp"
 
 namespace evo {
 namespace {
@@ -93,16 +95,22 @@ struct AlpsSppLink::Impl {
     pthread_mutex_t mu, requestMu;
     pthread_cond_t cv;
     int pair[2];
-    bool link, borrowed, requireConnect, remoteClosed, txPending, txAllowed, uuidWaiting, cfgWaiting;
+    // link, borrowed, remoteClosed, rx: the socket pair of the link exposed to the reader, and the Bluetooth
+    // connection behind it. connectPending, pendingRx: a newer connection the stack reported while that pair was still
+    // held (by its reader until closeLink, or by its last bytes on their way to it), and what it sent meanwhile.
+    bool link, borrowed, requireConnect, remoteClosed, connectPending, txPending, txAllowed, uuidWaiting, cfgWaiting;
     bool uuidPoisoned, cfgPoisoned, cfgWrite;
     int uuidStatus, cfgStatus;
     uint8_t cfgInst;
     uint16_t cfgId;
     uint32_t txSince;
-    std::vector<uint8_t> rx, cfgData;
+    std::vector<uint8_t> rx, pendingRx, cfgData;
     size_t rxOffset;
     uint8_t phone[6];  // the device whose Android Auto link last opened, to tell it from the others in the log
     bool phoneKnown;
+    PhoneAudioRecall recall;  // its calls and audio, asked for again while a wireless session runs
+    uint32_t connectAskedAt;
+    bool connectAsked;  // a connection request of ours waits for its confirmation (logged, nothing else)
 
     Impl()
         : conn(nullptr),
@@ -116,6 +124,7 @@ struct AlpsSppLink::Impl {
           borrowed(false),
           requireConnect(false),
           remoteClosed(false),
+          connectPending(false),
           txPending(false),
           txAllowed(true),
           uuidWaiting(false),
@@ -129,7 +138,9 @@ struct AlpsSppLink::Impl {
           cfgId(0),
           txSince(0),
           rxOffset(0),
-          phoneKnown(false) {
+          phoneKnown(false),
+          connectAskedAt(0),
+          connectAsked(false) {
         memset(phone, 0, sizeof(phone));
         pair[0] = pair[1] = -1;
         pthread_mutex_init(&mu, nullptr);
@@ -165,6 +176,24 @@ struct AlpsSppLink::Impl {
         rx.clear();
         rxOffset = 0;
         pthread_cond_broadcast(&cv);
+        openPending();
+    }
+    // mu held. Once the previous pair is closed, the link of the connection that came meanwhile, with what it sent.
+    void openPending() {
+        if (!connectPending || link || pair[1] >= 0) {
+            return;
+        }
+        connectPending = false;
+        requireConnect = false;  // the stack reported it connected
+        std::vector<uint8_t> early;
+        early.swap(pendingRx);
+        if (!openLink()) {
+            return;
+        }
+        ELOG("SPP", "link of the phone's new connection, %u byte(s) received while the previous one was closing",
+             static_cast<unsigned>(early.size()));
+        rx.swap(early);
+        rxOffset = 0;
     }
     bool openLink() {
         if (link) {
@@ -173,11 +202,11 @@ struct AlpsSppLink::Impl {
         if (pair[1] >= 0 || monitor || !active || requireConnect) {
             return false;
         }
-        if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) {
+        // Close-on-exec from the start, not a moment later: other threads start programs meanwhile.
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0) {
             return false;
         }
-        if (fcntl(pair[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(pair[1], F_SETFD, FD_CLOEXEC) < 0 ||
-            fcntl(pair[0], F_SETFL, O_NONBLOCK) < 0) {
+        if (fcntl(pair[0], F_SETFL, O_NONBLOCK) < 0) {
             breakLink();
             return false;
         }
@@ -276,6 +305,16 @@ struct AlpsSppLink::Impl {
                 pthread_cond_broadcast(&cv);
                 return;
             }
+            if (!strcmp(member, "BtApplDeviceConnectCfm")) {
+                // Also sent for btmbt's own requests: only the first one within 2 s of ours is taken for its answer.
+                uint8_t status;
+                if (connectAsked && monoMs() - connectAskedAt <= 2000 && dbus_message_has_signature(m, "y") &&
+                    dbus_message_get_args(m, nullptr, DBUS_TYPE_BYTE, &status, DBUS_TYPE_INVALID)) {
+                    ELOG("PhoneAudio", "connection request %s (status %u)", status ? "refused" : "taken", status);
+                }
+                connectAsked = false;
+                return;
+            }
             const bool connecting = !strcmp(member, "BtApplDeviceConnectInd");
             if (!connecting && strcmp(member, "BtApplDeviceDisconnectInd")) {
                 return;
@@ -321,12 +360,40 @@ struct AlpsSppLink::Impl {
                 ELOG("SPP", "%s instance=%u function=%llu status=%u reason=%u%s", member, instance,
                      (unsigned long long)function, status, reason, who);
             }
+            if (!monitor && phoneKnown && !memcmp(phone, addr, sizeof(phone))) {
+                const uint32_t now = monoMs();
+                if (!connecting && recall.disconnected(function, reason, now)) {
+                    ELOG("PhoneAudio",
+                         "phone's %s: dropped on its own (reason %u) while Android Auto runs; asked for again in %u s "
+                         "unless the car or the phone connect it first",
+                         PhoneAudioRecall::name(function), reason, PhoneAudioRecall::kFirstMs / 1000);
+                } else if (connecting && recall.connected(function, (status & 0x7f) == 0, now)) {
+                    ELOG("PhoneAudio", "phone's %s: connected again, %u s after the drop",
+                         PhoneAudioRecall::name(function), recall.sinceDrop(now) / 1000);
+                }
+            }
             if (!ours) {
                 return;
             }
             if (connecting) {
                 requireConnect = false;
-                openLink();
+                // A phone opens its link again 0.1 s after it closed (MINI F56): the previous pair may still be held,
+                // by its reader until closeLink() or by its last bytes on their way to it. Its connection is kept for
+                // the moment that pair is closed; opening it now failed, and the phone's data was dropped until its
+                // next connection.
+                if (link ? remoteClosed : pair[1] >= 0) {
+                    if (!connectPending) {  // a second report of the same connection keeps what it sent
+                        ELOG("SPP", "new connection while the previous link is still held: opened once it is closed");
+                    }
+                    connectPending = true;
+                } else {
+                    openLink();
+                }
+            } else if (connectPending) {
+                // The new connection went before the previous link was closed: nothing is left of it.
+                connectPending = false;
+                pendingRx.clear();
+                requireConnect = true;
             } else {
                 // Preserve bytes already received before exposing EOF to the WPP reader.
                 remoteClosed = true;
@@ -373,6 +440,17 @@ struct AlpsSppLink::Impl {
             const uint8_t* data;
             int n;
             if (!byteArray(it, data, n) || n != len || !n) {
+                return;
+            }
+            if (connectPending) {  // the new connection's, kept until its link opens
+                if (pendingRx.size() + n > maxRx) {
+                    ELOG("SPP", "receive buffer full before the new link opened: that connection is dropped");
+                    connectPending = false;
+                    pendingRx.clear();
+                    requireConnect = true;
+                    return;
+                }
+                pendingRx.insert(pendingRx.end(), data, data + n);
                 return;
             }
             if (remoteClosed || !openLink()) {
@@ -532,6 +610,40 @@ struct AlpsSppLink::Impl {
     }
 };
 
+int queryAlpsServiceUid() {
+    pthread_once(&dbusOnce, initDbus);
+    if (!dbusReady) {
+        return -1;
+    }
+    DBusError e;
+    dbus_error_init(&e);
+    DBusConnection* conn = dbus_bus_get_private(DBUS_BUS_SYSTEM, &e);
+    if (!conn) {
+        dbus_error_free(&e);
+        return -1;
+    }
+    dbus_connection_set_exit_on_disconnect(conn, FALSE);
+    DBusMessage* q =
+        dbus_message_new_method_call(DBUS_SERVICE_DBUS, DBUS_PATH_DBUS, DBUS_INTERFACE_DBUS, "GetConnectionUnixUser");
+    DBusMessage* reply = nullptr;
+    if (q && dbus_message_append_args(q, DBUS_TYPE_STRING, &service, DBUS_TYPE_INVALID)) {
+        reply = dbus_connection_send_with_reply_and_block(conn, q, 2000, &e);
+    }
+    if (q) {
+        dbus_message_unref(q);
+    }
+    dbus_uint32_t uid = 0;
+    const bool ok = reply && !dbus_error_is_set(&e) &&
+                    dbus_message_get_args(reply, nullptr, DBUS_TYPE_UINT32, &uid, DBUS_TYPE_INVALID);
+    if (reply) {
+        dbus_message_unref(reply);
+    }
+    dbus_error_free(&e);
+    dbus_connection_close(conn);
+    dbus_connection_unref(conn);
+    return (ok && uid <= static_cast<dbus_uint32_t>(INT_MAX)) ? static_cast<int>(uid) : -1;
+}
+
 AlpsSppLink::AlpsSppLink() : p_(new Impl) {}
 AlpsSppLink::~AlpsSppLink() {
     stop();
@@ -622,7 +734,8 @@ bool AlpsSppLink::start(uint8_t instance) {
         Lock lock(p_->mu);
         p_->inst = instance;
         p_->active = true;
-        p_->uuidPoisoned = p_->cfgPoisoned = p_->requireConnect = p_->remoteClosed = false;
+        p_->uuidPoisoned = p_->cfgPoisoned = p_->requireConnect = p_->remoteClosed = p_->connectPending = false;
+        p_->pendingRx.clear();
     }
     if (pthread_create(&p_->dispatchThread, nullptr, Impl::dispatch, p_) != 0) {
         stop();
@@ -734,6 +847,7 @@ void AlpsSppLink::closeLink() {
         p_->pair[1] = -1;
     }
     p_->borrowed = false;
+    p_->openPending();  // a connection that came while the reader held this link
 }
 void AlpsSppLink::interruptLink() {
     Lock lock(p_->mu);
@@ -789,6 +903,37 @@ bool AlpsSppLink::requestSppDisconnect() {
     bool valid =
         m && dbus_message_append_args(m, DBUS_TYPE_UINT64, &function, DBUS_TYPE_BYTE, &p_->inst, DBUS_TYPE_INVALID);
     return sendRequest(p_->conn, m, valid);
+}
+void AlpsSppLink::keepPhoneAudio(bool sessionRunning, uint32_t nowMs) {
+    Lock request(p_->requestMu);
+    Lock lock(p_->mu);
+    if (!p_->active || p_->monitor) {
+        return;
+    }
+    const uint64_t missing = p_->recall.missing();
+    p_->recall.session(sessionRunning);
+    if (missing && !p_->recall.missing()) {
+        ELOG("PhoneAudio", "session over with the phone's %s still missing: left to the car",
+             PhoneAudioRecall::name(missing));
+    }
+    const uint64_t function = p_->phoneKnown ? p_->recall.due(nowMs) : 0;
+    if (!function) {
+        return;
+    }
+    DBusMessage* m = dbus_message_new_method_call(p_->owner.c_str(), path, dm, "BtApplDeviceConnectReq");
+    const uint8_t* address = p_->phone;
+    dbus_uint64_t asked = function;
+    uint8_t instance = 0;
+    const bool valid = m && dbus_message_append_args(m, DBUS_TYPE_ARRAY, DBUS_TYPE_BYTE, &address, 6, DBUS_TYPE_UINT64,
+                                                     &asked, DBUS_TYPE_BYTE, &instance, DBUS_TYPE_INVALID);
+    const bool sent = sendRequest(p_->conn, m, valid);
+    if (sent) {
+        p_->connectAsked = true;
+        p_->connectAskedAt = monoMs();
+    }
+    ELOG("PhoneAudio", "phone's %s: still missing %u s after the drop; %s (request %u)",
+         PhoneAudioRecall::name(function), p_->recall.sinceDrop(nowMs) / 1000,
+         sent ? "the Bluetooth stack is asked to connect it" : "request not sent", p_->recall.requests());
 }
 std::string AlpsSppLink::introspect(const char* objectPath) {
     Lock request(p_->requestMu);

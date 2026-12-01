@@ -19,8 +19,9 @@ public:
     // A phone connection is being prepared or its Android Auto session runs: no new handshake meanwhile.
     virtual bool projectionBusy() = 0;
     virtual void sppLinkOpened() = 0;
-    // Just before the phone is told the access point: the next phone that joins it must be offered no U-APSD
-    // (ap_uapsd.hpp). Made each time, as wland can start hostapd again from its own file.
+    // When the loop starts, ahead of any phone, and just before a phone is told the access point: the next phone that
+    // joins it must be offered no U-APSD and no 802.11n (ap_uapsd.hpp). Made each time, as wland can start hostapd
+    // again from its own file.
     virtual void prepareAccessPoint() = 0;
     // A handshake ended: the phone spoke the wireless protocol, it accepted the Wi-Fi.
     virtual void handshakeEnded(bool spoke, bool accepted) = 0;
@@ -37,7 +38,8 @@ protected:
 // once the phone accepts, the link is served until it closes, or until a session is lost while nothing else runs: the
 // Bluetooth stack is then asked to drop the link, the phone opens it again and gets a new handshake (a phone that
 // keeps the link never comes back on its own). A link that comes up while a projection is busy is listened to (a ping
-// is answered, nothing else is sent) until it closes or that projection ends.
+// is answered, nothing else is sent) until it closes or that projection ends; one that turns out to be the BMW app's
+// meanwhile is closed with nothing written.
 void runWirelessLoop(AlpsSppLink& bt, const aa::ApInfo& ap, uint16_t port, WirelessHost& host);
 
 }  // namespace evo

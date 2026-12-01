@@ -18,11 +18,17 @@
 #include "service_contract.hpp"
 #include "wireless_setup.hpp"
 
-static std::atomic<int> starts(0), waits(0), listens(0), serves(0), prepared(0), sppDrops(0);
+static std::atomic<int> starts(0), waits(0), listens(0), serves(0), prepared(0), sppDrops(0), rebuilt(0);
+static std::atomic<int> onHt(0);  // stations on 802.11n the fake access point reports
+// The phone's calls and audio are looked after on every turn of the loop, told whether a projection runs.
+static std::atomic<int> audioKeptBusy(0), audioKeptIdle(0);
 static std::atomic<bool> fixtureLink(true), borrowed(false);
 static std::atomic<bool> phoneKeepsLink(false);  // the phone keeps its Bluetooth link after accepting the Wi-Fi
+static std::atomic<bool> bmwAppsLink(false);     // the link listened to is the BMW app's: BCL seen, link still up
 static evo::ServiceApp* instance = 0;
-static volatile sig_atomic_t quitFlag = 0;
+static std::atomic<int> quitFlag(0);
+static bool (*apStopping)(void*) = 0;  // how the access point's hostapd commands see the service's stop
+static void* apUser = 0;
 namespace evo {
 AlpsSppLink::AlpsSppLink() : p_(0) {}
 AlpsSppLink::~AlpsSppLink() {}
@@ -51,10 +57,24 @@ bool AlpsSppLink::requestSppDisconnect() {
     ++sppDrops;
     return true;
 }
-// The access point is made ready (no U-APSD) once before every handshake, never during one.
-UapsdOffer withdrawAccessPointUapsd() {
+void AlpsSppLink::keepPhoneAudio(bool sessionRunning, uint32_t) {
+    ++(sessionRunning ? audioKeptBusy : audioKeptIdle);
+}
+// The access point is made ready (no U-APSD, no 802.11n) when the loop starts and once before every handshake, never
+// during one, told how to see the service's stop (each hostapd command may take 5 s). again: for a station on 802.11n.
+UapsdOffer withdrawAccessPointUapsd(bool (*stopping)(void*), void* user, bool again) {
+    assert(stopping && !stopping(user));
+    apStopping = stopping;
+    apUser = user;
+    if (again) {
+        ++rebuilt;
+        return UapsdOffer::kRejoined;
+    }
     ++prepared;
     return UapsdOffer::kWithdrawn;
+}
+int accessPointHtStations() {
+    return onHt;
 }
 }  // namespace evo
 namespace aa {
@@ -62,7 +82,7 @@ WirelessSetup::WirelessSetup(int fd, const ApInfo& ap, uint16_t port, int peekMs
     : fd_(fd), ap_(ap), port_(port), peekMs_(peekMs), foreign_(false), spoke_(true), heard_(0) {}
 bool WirelessSetup::handshake(int) {
     assert(fd_ == 42 && peekMs_ == 300 && port_ == 50000);
-    assert(prepared == starts + 1);
+    assert(prepared == starts + 2);  // the loop's start, then each handshake
     pthread_mutex_lock(&instance->mu);
     instance->tcpPreparing = true;
     pthread_mutex_unlock(&instance->mu);
@@ -80,10 +100,11 @@ bool WirelessSetup::serve(int) {
     usleep(10000);
     return fixtureLink;
 }
+// As the real one: false once the link turned out to be the BMW app's (its BCL header), the Bluetooth link still up.
 bool WirelessSetup::listen(int) {
     ++listens;
     usleep(10000);
-    return true;
+    return !bmwAppsLink;
 }
 }  // namespace aa
 static void preparing(bool value) {
@@ -279,11 +300,49 @@ int main() {
         evo::ServiceApp::command(quit, &app);
         assert(quitFlag == 1);
     }
+    {  // A phone that connects while a station is on 802.11n: the beacon is rebuilt and the connection refused, so the
+       // phone comes back; twice in a row at most. A clean check starts the count again; unreadable stations refuse
+       // none.
+        app.ready = true;
+        const int cases[][4] = {// stations on 802.11n, session starts, rebuilds so far, sessions lost so far
+                                {1, 0, 1, 1}, {1, 0, 2, 2}, {1, 1, 2, 2}, {0, 1, 2, 2}, {1, 0, 3, 3}, {-1, 1, 3, 3}};
+        for (const auto& c : cases) {
+            onHt = c[0];
+            int pair[2];
+            assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+            evo::ServiceApp::connected(pair[0], &app);
+            assert(app.session.isActive() == (c[1] != 0) && rebuilt == c[2]);
+            assert(static_cast<int>(app.lostSessions()) == c[3]);
+            assert(!app.tcpPreparing);
+            if (!c[1]) {
+                char byte;
+                assert(read(pair[1], &byte, 1) == 0);  // the phone's connection was closed, nothing sent into it
+            }
+            app.session.stop();
+            close(pair[1]);
+        }
+        onHt = 0;
+        app.ready = false;
+        app.lostWireless = 0;
+    }
     preparing(true);
     pthread_t thread;
     assert(pthread_create(&thread, 0, evo::ServiceApp::wireless, &app) == 0);
     usleep(250000);
     assert(starts == 0 && listens > 0);  // the link is listened to, no handshake goes into it
+    {  // The link listened to turns out to be the BMW app's (BCL, slot 0 above all): closed, still no handshake.
+        bmwAppsLink = true;
+        assert(linkClosedWithin(2000));
+        usleep(50000);
+        pthread_mutex_lock(&app.mu);
+        assert(starts == 0 && app.sppLinks == 0 && prepared == 1);
+        pthread_mutex_unlock(&app.mu);
+        bmwAppsLink = false;
+        fixtureLink = true;  // the phone's own link comes next, listened to while the connection is prepared
+        const int listened = listens;
+        usleep(100000);
+        assert(starts == 0 && listens > listened);
+    }
     preparing(false);
     awaitStarts(1);
     int peers[2];
@@ -292,9 +351,10 @@ int main() {
     mediaRecall(app);
     preparing(false);
     fixtureLink = true;  // phone reopens SPP while TCP projection is active
-    const int listened = listens;
+    const int listened = listens, keptBusy = audioKeptBusy;
     usleep(350000);
     assert(starts == 1 && app.session.isActive() && listens > listened);
+    assert(audioKeptBusy > keptBusy + 1);  // looked after while the link is listened to, the session running
     app.session.stop();
     app.ready = app.videoEnabled = true;
     app.focus = false;
@@ -328,13 +388,16 @@ int main() {
         pthread_mutex_unlock(&app.mu);
         phoneKeepsLink = false;
     }
+    assert(apStopping && !apStopping(apUser));
     app.requestStop();
+    assert(apStopping(apUser));  // what the hostapd commands ask before each one
     pthread_join(thread, 0);
     pthread_mutex_lock(&app.mu);
     assert(app.wirelessDone && app.sppLinks == 4 && app.wppReply && app.wppAccepted);
     pthread_mutex_unlock(&app.mu);
+    assert(audioKeptIdle > 0);  // and told when nothing runs
     puts(
-        "PASS actual wireless loop: no handshake during TCP preparation or active session, rearmed after session stop, "
-        "Bluetooth link closed after a lost wireless session; app commands and volume through the peeks; PC socketpair "
-        "only");
+        "PASS actual wireless loop: no handshake during TCP preparation or active session, nor into the BMW app's link "
+        "found then, rearmed after session stop, Bluetooth link closed after a lost wireless session; app commands and "
+        "volume through the peeks; PC socketpair only");
 }
