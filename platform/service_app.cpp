@@ -30,6 +30,7 @@ ServiceApp::ServiceApp(uint16_t p, bool v, volatile sig_atomic_t* quit)
       pendingFocus(0),
       sppLinks(0),
       tcpLinks(0),
+      recoveryGeneration_(0),
       videoFrames(0),
       wppReply(false),
       wppAccepted(false),
@@ -82,6 +83,24 @@ void ServiceApp::sppLinkOpened() {
     pthread_mutex_lock(&mu);
     ++sppLinks;
     pthread_mutex_unlock(&mu);
+}
+
+unsigned ServiceApp::recoveryGeneration() {
+    pthread_mutex_lock(&mu);
+    const unsigned value = recoveryGeneration_;
+    pthread_mutex_unlock(&mu);
+    return value;
+}
+
+bool ServiceApp::retryWirelessStart(aa::WirelessSetup& setup) {
+    pthread_mutex_lock(&connectMu);
+    const bool idle = !stopRequested() && !projectionBusy();
+    const bool ok = !idle || setup.requestStart();
+    if (idle) {
+        ELOG("ServiceApp", "transport ended: WPP TCP restart request %s", ok ? "sent" : "failed");
+    }
+    pthread_mutex_unlock(&connectMu);
+    return ok;
 }
 
 void ServiceApp::handshakeEnded(bool spoke, bool accepted) {
@@ -329,6 +348,9 @@ void ServiceApp::ended(void* user) {
     a->kombi.onSessionEnded();
     pthread_mutex_lock(&a->mu);
     a->focus = false;
+    if (a->session.reconnectRequested()) {
+        ++a->recoveryGeneration_;
+    }
     pthread_mutex_unlock(&a->mu);
     a->server.notifySessionEnded();
     ELOG("ServiceApp", "session ended");

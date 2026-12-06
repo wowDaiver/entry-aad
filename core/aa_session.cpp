@@ -55,6 +55,9 @@ AASession::AASession()
       vehicleFile_(nullptr),
       softwareVersion_(nullptr),
       videoReady_(false),
+      writeFailed_(false),
+      normalEnd_(false),
+      lastRxMs_(0),
       mediaMessages_(0),
       microphoneChunks_(0) {
     pthread_mutex_init(&lifecycleLock_, nullptr);
@@ -202,6 +205,8 @@ bool AASession::start(int client_fd) {
     assembler_.clear();
     inbox_.reset();
     videoReady_ = false;
+    writeFailed_ = normalEnd_ = false;
+    lastRxMs_ = locationClockMs();
     microphoneChunks_ = 0;
     mediaMessages_ = 0;
     memset(mediaSessions_, 0, sizeof(mediaSessions_));
@@ -274,7 +279,6 @@ void AASession::finish() {
 
 bool AASession::receiveExactly(uint8_t* to, size_t size) {
     size_t got = 0;
-    uint64_t lastDataMs = locationClockMs();
     const int wakeFd = inbox_.wakeFd();
     while (got < size && running()) {
         const int fd = socket_;
@@ -299,50 +303,88 @@ bool AASession::receiveExactly(uint8_t* to, size_t size) {
             }
             return false;
         }
+        // Drain readable phone bytes before an outbound car batch can block us.
+        if (ready > 0 && FD_ISSET(fd, &readable)) {
+            const ssize_t n = recv(fd, to + got, size - got, 0);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+                continue;
+            }
+            if (n <= 0) {
+                return false;
+            }
+            lastRxMs_ = locationClockMs();
+            got += static_cast<size_t>(n);
+        }
         if (ready > 0 && wakeFd >= 0 && FD_ISSET(wakeFd, &readable)) {
             inbox_.emptyWake();
             sendCarInput();
+            if (writeFailed_) {
+                return false;
+            }
         }
         if (ready == 0 || !FD_ISSET(fd, &readable)) {
             // Silence is measured on the clock: car input wakes this loop far more often than once a second.
-            const uint64_t silentMs = locationClockMs() - lastDataMs;
+            const uint64_t silentMs = locationClockMs() - lastRxMs_;
             if (silentMs >= kSilenceMs) {
-                printf("[AASession] No data from phone for %u s: treating session as dead.\n",
-                       static_cast<unsigned>(silentMs / 1000));
+                printf("[AASession] RX silence %u ms, partial=%u/%u: ending session.\n",
+                       static_cast<unsigned>(silentMs), static_cast<unsigned>(got), static_cast<unsigned>(size));
                 return false;
             }
             continue;
         }
-        lastDataMs = locationClockMs();
-        const ssize_t n = recv(fd, to + got, size - got, 0);
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n <= 0) {
-            return false;
-        }
-        got += static_cast<size_t>(n);
     }
     return got == size;
 }
 
 bool AASession::sendExactly(const uint8_t* data, size_t size) {
+    if (writeFailed_) {
+        return false;
+    }
     size_t sent = 0;
+    const uint64_t deadline = locationClockMs() + kSilenceMs;
     while (sent < size && running()) {
         const int fd = socket_;
         if (fd < 0) {
             return false;
         }
-        const ssize_t n = send(fd, data + sent, size - sent, 0);
+        // A single frame has one wall-clock deadline, including partial writes and EINTR.
+        if (locationClockMs() >= deadline) {
+            break;
+        }
+        int flags = MSG_DONTWAIT;
+#ifdef MSG_NOSIGNAL
+        flags |= MSG_NOSIGNAL;
+#endif
+        const ssize_t n = send(fd, data + sent, size - sent, flags);
         if (n < 0 && errno == EINTR) {
             continue;
         }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            fd_set writable;
+            FD_ZERO(&writable);
+            FD_SET(fd, &writable);
+            timeval wait = {0, 100000};
+            const int ready = select(fd + 1, nullptr, &writable, nullptr, &wait);
+            if (ready >= 0 || errno == EINTR) {
+                continue;
+            }
+            break;
+        }
         if (n <= 0) {
-            return false;
+            break;
         }
         sent += static_cast<size_t>(n);
     }
-    return sent == size;
+    if (sent == size) {
+        return true;
+    }
+    // Every caller, including void channel handlers, must stop using a truncated wire/TLS stream.
+    // Keep running_ set: finish() still needs to notify the service exactly once.
+    writeFailed_ = true;
+    printf("[AASession] TX failed/stalled, partial=%u/%u errno=%d: ending session.\n", static_cast<unsigned>(sent),
+           static_cast<unsigned>(size), errno);
+    interrupt();
+    return false;
 }
 
 bool AASession::sendFrame(uint8_t channel, uint8_t flags, const uint8_t* payload, size_t size) {
@@ -355,6 +397,9 @@ bool AASession::sendPlain(uint8_t channel, const Message& message) {
 }
 
 bool AASession::sendSealed(uint8_t channel, const Message& message, uint8_t flags) {
+    if (writeFailed_) {
+        return false;
+    }
     std::vector<uint8_t> records;
     return tls_.seal(&message[0], message.size(), records) && sendFrame(channel, flags, &records[0], records.size());
 }

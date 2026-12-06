@@ -59,6 +59,9 @@ bool WirelessSetup::handshake(int) {
 bool WirelessSetup::serve(int) {
     return false;
 }
+bool WirelessSetup::requestStart() {
+    return true;
+}
 }  // namespace aa
 static void preparing(bool value) {
     pthread_mutex_lock(&instance->mu);

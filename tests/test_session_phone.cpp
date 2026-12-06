@@ -428,6 +428,14 @@ public:
         }
     }
     void setQuiet(bool quiet) { quiet_ = quiet; }
+    void expectVideoAck() {
+        uint8_t channel = 0, flags = 0;
+        Bytes message;
+        if (receive(channel, flags, message) <= 0 || channel != 6 || message != bytes({0x80, 0x04, 0x08, 0, 0x10, 1})) {
+            fprintf(stderr, "FAIL video ACK must arrive while the decoder callback is held\n");
+            exit(1);
+        }
+    }
 
 private:
     void frame(uint8_t channel, uint8_t flags, const Bytes& payload, const uint32_t* total) {
@@ -559,6 +567,21 @@ void pauseOnVideo(Phone& phone, std::vector<std::string>& log, const char* what)
 void resume(Phone& phone) {
     g_pause.release();
     phone.settle();
+}
+
+// Decoder feed can wait independently of the phone's flow-control window. No golden is regenerated for this test.
+void ackBeforeDecoder() {
+    std::vector<std::string> ignored;
+    Link link;
+    Phone phone(link.phoneFd, ignored);
+    phone.handshake();
+    pauseOnVideo(phone, ignored, "ACK before decoder");
+    phone.expectVideoAck();  // callback cannot return until release(): old ordering times out here
+    resume(phone);
+    phone.leave();
+    ended(link, ignored);
+    link.session.stop();  // join the ended callback before clearing this scenario's event sink
+    takeEvents();
 }
 
 // ---- scenarios ----------------------------------------------------------------------------------------------------
@@ -1031,6 +1054,7 @@ int main(int argc, char** argv) {
     if (console < 0 || sink < 0 || dup2(sink, 1) < 0) {
         return 1;
     }
+    ackBeforeDecoder();
     std::vector<std::string> out;
     for (size_t i = 0; i < sizeof(kScenarios) / sizeof(kScenarios[0]); ++i) {
         out.push_back(std::string("== ") + kScenarios[i].name);

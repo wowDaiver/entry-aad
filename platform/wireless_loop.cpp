@@ -6,7 +6,9 @@
 #include <unistd.h>
 
 #include "alps_spp.hpp"
+#include "car_location.hpp"
 #include "evo_log.hpp"
+#include "wireless_retry.hpp"
 
 namespace evo {
 
@@ -35,11 +37,18 @@ void runWirelessLoop(AlpsSppLink& bt, const aa::ApInfo& ap, uint16_t port, Wirel
         ELOG("WirelessLoop", "SPP link open; starting the WPP exchange");
         // Credentials are captured from the live AP at startup, never from the saved car report.
         aa::WirelessSetup setup(fd, ap, port, kPeekMs);
+        WirelessRetry retry(host.recoveryGeneration());
         bool ok = !host.stopRequested() && setup.handshake(10000);
         host.handshakeEnded(setup.spokeWireless(), ok);
         if (ok) {
             ELOG("WirelessLoop", "WPP accepted; waiting for TCP on port %u", port);
             while (!host.stopRequested() && bt.linkUp() && setup.serve(1000)) {
+                // Read the generation first: an end between these reads is picked up on the next turn.
+                const unsigned generation = host.recoveryGeneration();
+                const bool busy = host.projectionBusy();
+                if (retry.turn(aa::locationClockMs(), generation, busy) && !host.retryWirelessStart(setup)) {
+                    break;
+                }
             }
         }
         bt.closeLink();  // owns fd; no close(fd) in the caller

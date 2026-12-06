@@ -4,6 +4,7 @@
 #include "wireless_setup.hpp"
 
 #include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -158,16 +159,27 @@ bool WirelessSetup::write(const std::vector<uint8_t>& message) {
     printf("[Wireless] RAW TX t=%llu +%u\n", static_cast<unsigned long long>(monotonicMs()),
            static_cast<unsigned>(message.size()));
     size_t done = 0;
+    const uint64_t deadline = monotonicMs() + 1000;
     while (done < message.size()) {
-        const ssize_t n = ::write(fd_, &message[done], message.size() - done);
+        if (monotonicMs() >= deadline) {
+            return false;
+        }
+        int flags = MSG_DONTWAIT;
+#ifdef MSG_NOSIGNAL
+        flags |= MSG_NOSIGNAL;
+#endif
+        const ssize_t n = send(fd_, &message[done], message.size() - done, flags);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            if (errno == EAGAIN) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 usleep(10000);
                 continue;
             }
+            return false;
+        }
+        if (n == 0) {
             return false;
         }
         done += static_cast<size_t>(n);
@@ -395,6 +407,10 @@ bool WirelessSetup::serve(int waitMs) {
         }
     }
     return filled != kGone;
+}
+
+bool WirelessSetup::requestStart() {
+    return spoke_ && !foreign_ && write(startRequest(ap_, port_));
 }
 
 }  // namespace aa

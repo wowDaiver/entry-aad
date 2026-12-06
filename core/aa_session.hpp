@@ -42,6 +42,8 @@ public:
     // Ends the session and joins its thread. The ended callback does not run.
     void stop();
     bool isActive() const { return running(); }
+    // Valid in the ended callback: false for the phone's explicit ByeBye.
+    bool reconnectRequested() const { return !normalEnd_; }
 
     // Set before start().
     void setDisconnectCallback(SessionEndedCallback cb, void* user_data = nullptr);
@@ -146,11 +148,13 @@ private:
     // Session thread only.
     TlsClient tls_;
     MessageAssembler assembler_;
-    bool videoReady_;             // the phone set the video channel up: a focus can go
-    uint32_t mediaSessions_[32];  // per channel, the session id of its start indication, echoed in our acks
-    uint32_t mediaMessages_;      // media messages received, every channel
-    uint32_t audioMessages_[2];   // guidance (8), media (9)
-    uint32_t microphoneChunks_;   // sent since the phone opened the microphone
+    bool videoReady_;               // the phone set the video channel up: a focus can go
+    bool writeFailed_, normalEnd_;  // session thread only; reset before it starts
+    uint64_t lastRxMs_;             // positive recv(), across header/payload boundaries
+    uint32_t mediaSessions_[32];    // per channel, the session id of its start indication, echoed in our acks
+    uint32_t mediaMessages_;        // media messages received, every channel
+    uint32_t audioMessages_[2];     // guidance (8), media (9)
+    uint32_t microphoneChunks_;     // sent since the phone opened the microphone
     // Log throttles, per session.
     unsigned framesSeen_[256];
     unsigned keysLogged_, movesLogged_, navigationLogged_, pings_;

@@ -197,6 +197,7 @@ void AASession::onNavigationFocus(const Message& message) {
 // The phone ends the session: answered, then the session ends here. Left unanswered while waiting for the phone to
 // close, the phone was seen sending ByeBye right after the discovery and reconnecting every 3 s.
 void AASession::onByeBye(const Message& message) {
+    normalEnd_ = true;
     const uint32_t reason = bodyField(message, 1);
     const bool sent = sendSealed(channel::kControl, message::byeByeResponse());
     printf("[AASession] >>> ByeByeRequest (reason=%d%s, %u media messages): ByeByeResponse %s, ending the session\n",
@@ -292,6 +293,12 @@ void AASession::onMedia(uint8_t channel, uint16_t id, const Message& message) {
         }
         const uint8_t* data = &message[offset];
         const size_t size = message.size() - offset;
+        // The complete message is accepted. Return the phone's credit before decoder feed/locks, which can
+        // wait for a DMA buffer. A local video drop must not consume the phone's whole unacked window.
+        sendSealed(channel, message::mediaAck(mediaSessions_[channel & 31]));
+        if (writeFailed_) {
+            return;
+        }
         if (id == msg::kMediaConfig) {
             printf("[AASession] >>> Received H.264 SPS/PPS codec config (%u bytes)!\n", static_cast<unsigned>(size));
             if (codec_.fn) {
@@ -303,6 +310,7 @@ void AASession::onMedia(uint8_t channel, uint16_t id, const Message& message) {
             video_.fn(mediaMessages_, data, size, bigEndian64(&message[kMessageIdSize]), video_.user);
             g_trail.stage = kTrailHandler;
         }
+        return;  // video was already acked; audio is acked below
     }
     sendSealed(channel, message::mediaAck(mediaSessions_[channel & 31]));
 }

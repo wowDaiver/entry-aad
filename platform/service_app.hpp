@@ -83,6 +83,8 @@ public:
     // ---- WirelessHost ----
     bool stopRequested() override;
     bool projectionBusy() override;
+    unsigned recoveryGeneration() override;
+    bool retryWirelessStart(aa::WirelessSetup& setup) override;
     void sppLinkOpened() override;
     void handshakeEnded(bool spoke, bool accepted) override;
 
@@ -110,6 +112,7 @@ public:
     PeekTiming peek;   // under mu
     EvoPill pill;
     unsigned sppLinks, tcpLinks;
+    unsigned recoveryGeneration_;       // under mu, abnormal session ends only
     std::atomic<unsigned> videoFrames;  // counted on the session thread without mu
     bool wppReply, wppAccepted;
 

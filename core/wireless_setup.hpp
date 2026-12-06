@@ -40,6 +40,8 @@ public:
     // After the handshake: answers pings and new info requests, waiting up to waitMs for data. False once the phone
     // closed the link.
     bool serve(int waitMs);
+    // On an already identified WPP link only: ask for a new TCP connection, preserving pending input.
+    bool requestStart();
     // The phone sent at least one well-formed message on this link (a working phone: WifiStartResponse at once).
     bool spokeWireless() const { return spoke_; }
 
