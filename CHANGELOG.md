@@ -17,6 +17,12 @@ QEMU avec les bibliothèques de la voiture).
 
 ### Corrigé
 
+- Reconnexion Android Auto après MAP : sur un G01 en USB, le téléphone cessait d'envoyer des données une fois
+  l'écran rendu à BMW, puis le service fermait la session après 5 s de silence. Après 2 s sans réception, le
+  service envoie maintenant un `PingRequest` Android Auto au téléphone et traite son `PingResponse` ; seul du
+  trafic reçu remet le délai à zéro. Un téléphone qui ne répond plus reste déconnecté après 5 s, même si le GPS
+  ou les commandes de la voiture réveillent le service. Aucun message BMW supplémentaire. Le défaut est
+  reproduit en voiture ; la correction est testée sur PC, pas encore essayée en voiture.
 - Flèches absentes sur le compteur du G01 / EntryNav2 002.146.002 : le compteur refusait le deuxième modèle
   de route du trajet capturé avec `0x26`, puis le service effaçait le guidage. Créer
   `/var/local/data/AA/kombi-single-maneuver` et redémarrer Android Auto sélectionne un graphe limité à la

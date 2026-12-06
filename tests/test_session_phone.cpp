@@ -429,6 +429,21 @@ public:
     }
     void setQuiet(bool quiet) { quiet_ = quiet; }
 
+    // An idle phone sends no video/status or requests of its own, but answers the head unit's plain ping.
+    bool idlePing(bool answer) {
+        uint8_t channel = 0, flags = 0;
+        Bytes message;
+        if (receive(channel, flags, message, 6500) <= 0 || channel != 0 || flags != kPlain || message.size() < 4 ||
+            message[0] != 0 || message[1] != 0x0b || message[2] != 0x08) {
+            return false;
+        }
+        if (answer) {
+            message[1] = 0x0c;  // PingResponse echoes the timestamp, independently of the production builder.
+            send(0, kPlain, message);
+        }
+        return true;
+    }
+
 private:
     void frame(uint8_t channel, uint8_t flags, const Bytes& payload, const uint32_t* total) {
         Bytes f =
@@ -451,11 +466,11 @@ private:
         }
     }
     // 1 complete, 0 the head unit closed, -1 nothing within kWaitMs.
-    int readExact(uint8_t* p, size_t n) {
+    int readExact(uint8_t* p, size_t n, int waitMs) {
         size_t done = 0;
         while (done < n) {
             pollfd pfd = {fd_, POLLIN, 0};
-            if (poll(&pfd, 1, kWaitMs) <= 0) {
+            if (poll(&pfd, 1, waitMs) <= 0) {
                 return -1;
             }
             const ssize_t got = read(fd_, p + done, n - done);
@@ -466,19 +481,19 @@ private:
         }
         return 1;
     }
-    int receive(uint8_t& channel, uint8_t& flags, Bytes& message) {
+    int receive(uint8_t& channel, uint8_t& flags, Bytes& message, int waitMs = kWaitMs) {
         uint8_t header[8];
-        int r = readExact(header, 4);
+        int r = readExact(header, 4, waitMs);
         if (r > 0) {
             channel = header[0];
             flags = header[1];
             if ((flags & 0x03) == 0x01) {
-                r = readExact(header + 4, 4);
+                r = readExact(header + 4, 4, waitMs);
             }
         }
         Bytes payload(r > 0 ? (header[2] << 8) | header[3] : 0);
         if (r > 0 && !payload.empty()) {
-            r = readExact(&payload[0], payload.size());
+            r = readExact(&payload[0], payload.size(), waitMs);
         }
         if (r <= 0) {
             log_.push_back(r == 0 ? "hu <closed>" : "hu <silent>");
@@ -967,6 +982,46 @@ struct Scenario {
     void (*run)(std::vector<std::string>&);
 };
 
+void checkIdle(bool okay, const char* why) {
+    if (!okay) {
+        fprintf(stderr, "FAIL background session: %s\n", why);
+        exit(1);
+    }
+}
+
+// MAP gives video focus to BMW. A healthy phone may then have nothing to send except a reply to our ping.
+// These timed checks are separate from the frozen transcript: it still compares every byte unchanged.
+void backgroundSession() {
+    std::vector<std::string> log;
+    Link link;
+    Phone phone(link.phoneFd, log);
+    phone.handshake();
+    phone.discover();
+    phone.send(6, kSealed, bytes({0x80, 0x00, 0x08, 0x03}));
+    phone.settle();
+    link.session.postVideoFocus(false);
+    phone.settle();
+    timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (unsigned i = 0; i < 4; ++i) {
+        checkIdle(phone.idlePing(true), "idle phone was disconnected instead of being probed");
+        checkIdle(link.session.isActive(), "replying phone lost its background session");
+    }
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    checkIdle(now.tv_sec - start.tv_sec >= 6, "background test did not cross the 5 s silence limit");
+    link.session.postVideoFocus(true);
+    phone.settle();
+    checkIdle(link.session.isActive(), "foreground recall restarted the connection");
+    checkIdle(phone.idlePing(false), "missing probe before the phone vanishes");
+    for (unsigned i = 0; i < 45 && link.session.isActive(); ++i) {
+        link.session.postVideoFocus(false);  // outgoing traffic/wake-ups must not keep a vanished phone alive
+        usleep(100000);
+    }
+    checkIdle(!link.session.isActive(), "outgoing traffic hid the vanished phone");
+    link.session.stop();
+    takeEvents();
+}
+
 const Scenario kScenarios[] = {{"full session", fullSession},
                                {"fragment edges", fragmentEdges},
                                {"plain edges", plainEdges},
@@ -1040,6 +1095,9 @@ int main(int argc, char** argv) {
             out.push_back("cb " + events[k]);
         }
     }
+    if (!writing) {
+        backgroundSession();
+    }
     fflush(stdout);
     dup2(console, 1);
     close(sink);
@@ -1072,7 +1130,7 @@ int main(int argc, char** argv) {
     }
     printf(
         "PASS session with a fake phone: %u lines as the golden (TLS handshake, discovery, every channel, car input "
-        "queues, odd fragments, cut frames, start/stop)\n",
+        "queues, odd fragments, cut frames, start/stop); idle background ping and vanished phone checked\n",
         static_cast<unsigned>(out.size()));
     return 0;
 }

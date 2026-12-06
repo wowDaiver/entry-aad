@@ -20,11 +20,11 @@
 namespace aa {
 namespace {
 
-// Silence from the phone after which it is gone: a wireless phone can vanish without closing the socket, and its last
-// picture would stay on screen. It pings every second and reports its media status every second, even while iDrive
-// has the screen. Measured on the clock (tests/test_session_silence): car input wakes the thread about 10 times a
-// second. 5 s, so that a short Wi-Fi gap does not end the session.
+// Giving video focus to BMW can stop the phone's video/status traffic. Probe a quiet, authenticated phone after
+// 2 s instead of assuming that silence means it vanished. Only received bytes reset the 5 s limit: an unanswered
+// ping, outgoing car input or GPS wake-ups must not keep a dead wireless connection's last picture on screen.
 const uint64_t kSilenceMs = 5000;
+const uint64_t kIdleProbeMs = 2000;
 const unsigned kFramesLoggedFirst = 40;  // per channel, then one frame in kFramesLoggedEvery
 const unsigned kFramesLoggedEvery = 300;
 const unsigned kKeysLogged = 200;  // evo_knob logs every key anyway
@@ -170,7 +170,7 @@ void AASession::closeSocket() {
 }
 
 void AASession::resetCounters() {
-    keysLogged_ = movesLogged_ = navigationLogged_ = pings_ = 0;
+    keysLogged_ = movesLogged_ = navigationLogged_ = pings_ = idlePings_ = idlePongs_ = 0;
     playbackState_ = kNoField;
     memset(framesSeen_, 0, sizeof(framesSeen_));
 }
@@ -279,6 +279,7 @@ void AASession::finish() {
 bool AASession::receiveExactly(uint8_t* to, size_t size) {
     size_t got = 0;
     uint64_t lastDataMs = locationClockMs();
+    bool probed = false;
     const int wakeFd = inbox_.wakeFd();
     while (got < size && running()) {
         const int fd = socket_;
@@ -315,6 +316,17 @@ bool AASession::receiveExactly(uint8_t* to, size_t size) {
                        static_cast<unsigned>(silentMs / 1000));
                 return false;
             }
+            if (!probed && silentMs >= kIdleProbeMs && tls_.established()) {
+                if (!sendPlain(channel::kControl, message::pingRequest(lastDataMs + silentMs))) {
+                    printf("[AASession] Idle PingRequest: SEND FAILED\n");
+                    return false;
+                }
+                probed = true;
+                if (idlePings_++ < 5 || idlePings_ % 300 == 0) {
+                    printf("[AASession] Idle PingRequest %u sent after %u ms without input\n", idlePings_,
+                           static_cast<unsigned>(silentMs));
+                }
+            }
             continue;
         }
         lastDataMs = locationClockMs();
@@ -329,6 +341,7 @@ bool AASession::receiveExactly(uint8_t* to, size_t size) {
         if (n <= 0) {
             return false;
         }
+        probed = false;
         got += static_cast<size_t>(n);
     }
     return got == size;

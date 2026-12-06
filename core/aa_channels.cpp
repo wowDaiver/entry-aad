@@ -124,6 +124,11 @@ bool AASession::onControl(uint16_t id, const Message& message) {
         case msg::kPingRequest:
             onPing(message);
             break;
+        case msg::kPingResponse:
+            if (idlePongs_++ < kPingsLogged || idlePongs_ % kPingsLogEvery == 0) {
+                printf("[AASession] Idle PingResponse %u received\n", idlePongs_);
+            }
+            break;
         default:
             printf("[AASession] Control Message RX: ID=0x%04X, Len=%u\n", id, static_cast<unsigned>(message.size()));
             break;

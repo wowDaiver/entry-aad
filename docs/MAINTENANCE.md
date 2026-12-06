@@ -45,6 +45,15 @@ rm -f /var/local/data/AA/kombi-single-maneuver
 Aucun redémarrage de l'iDrive ni changement de codage n'est nécessaire. Résultat et limites :
 [compatibilité](COMPATIBILITE.md#flèches-sur-le-compteur-g01--logiciel-146).
 
+## Une session silencieuse après MAP
+
+MAP rend l'écran à la navigation BMW sans arrêter Android Auto. Le téléphone peut alors ne plus envoyer de
+vidéo ni de statut. Après 2 s sans données reçues, le service lui envoie un `PingRequest` Android Auto, sur la
+connexion du téléphone uniquement. Un `PingResponse` garde la session disponible pour le prochain retour.
+Les lignes `Idle PingRequest` et `Idle PingResponse` sont limitées dans le journal : les cinq premières, puis une
+sur 300. Si le téléphone ne répond plus, le délai de 5 s reste actif ; un envoi ou un réveil par le GPS ne le
+remet jamais à zéro. Aucun nouveau message n'est envoyé à un service BMW.
+
 ## Journaux
 
 Sans le fichier `maintenance`, rien n'est journalisé, ni sur la mémoire flash ni en mémoire vive. Pour chercher une

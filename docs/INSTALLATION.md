@@ -120,6 +120,16 @@ voiture tout seul. La case *Démarrage automatique* du menu lance Android Auto a
 Android Auto peut aussi passer par un câble USB : cocher *Câble USB au lieu du sans-fil* dans le même menu, voir
 [USB](USB.md).
 
+### Vérifier le retour après MAP
+
+MAP ouvre la navigation BMW en gardant la session Android Auto connectée. Le téléphone peut alors ne plus envoyer
+de vidéo ni de statut : après 2 s sans réception, le service lui envoie un `PingRequest` Android Auto sur la connexion
+USB ou TCP déjà ouverte et traite son `PingResponse`. Aucun nouveau message BMW, abonnement MOST ni réglage réseau
+n'est ajouté. Un téléphone qui reste muet est toujours déconnecté après 5 s ; les envois ne prolongent pas ce délai.
+La correction est testée sur PC et sous QEMU, pas encore essayée en voiture. Lors de l'essai, laisser la carte BMW
+visible au moins 15 s, puis rouvrir Android Auto : la session doit rester la même, sans nouvelle connexion USB/TCP.
+Voir les lignes `Idle PingRequest` et `Idle PingResponse` dans le [journal](MAINTENANCE.md#une-session-silencieuse-après-map).
+
 ## Mettre à jour
 
 Refaire les étapes 1 à 3 avec la nouvelle archive, après avoir arrêté Android Auto depuis son menu. Les réglages de

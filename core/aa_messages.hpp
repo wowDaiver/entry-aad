@@ -29,6 +29,7 @@ Message tlsHandshake(const std::vector<uint8_t>& records);
 Message authComplete();
 Message discoveryResponse(const std::vector<uint8_t>& description);
 Message channelOpenResponse();
+Message pingRequest(uint64_t timestampMs);
 // Echoes the request's timestamp bytes as they came, when the request starts with that field.
 Message pingResponse(const Message& request);
 Message audioFocusResponse(uint32_t state);

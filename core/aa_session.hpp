@@ -46,7 +46,7 @@ public:
     void stop();
     bool isActive() const { return running(); }
     // The longest time the phone sent nothing since the previous call, in milliseconds, and starts over. Any thread.
-    // A phone that projects sends pings and status every second: seconds here are a link that stalled.
+    // A background phone can be quiet; the session probes it before declaring the connection lost.
     uint32_t takeLongestSilenceMs() { return longestSilenceMs_.exchange(0); }
 
     // Set before start().
@@ -164,7 +164,7 @@ private:
     uint32_t microphoneChunks_;   // sent since the phone opened the microphone
     // Log throttles, per session.
     unsigned framesSeen_[256];
-    unsigned keysLogged_, movesLogged_, navigationLogged_, pings_;
+    unsigned keysLogged_, movesLogged_, navigationLogged_, pings_, idlePings_, idlePongs_;
     uint32_t playbackState_;
 };
 

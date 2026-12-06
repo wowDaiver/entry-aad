@@ -100,6 +100,12 @@ Message channelOpenResponse() {
     return statusOnly(msg::kChannelOpenResponse, kStatusOk);
 }
 
+Message pingRequest(uint64_t timestampMs) {
+    Message m = withId(msg::kPingRequest);
+    pb::appendUint(m, kTimestampField, timestampMs);
+    return m;
+}
+
 Message pingResponse(const Message& request) {
     Message m = withId(msg::kPingResponse);
     if (request.size() > kMessageIdSize + 1 && request[kMessageIdSize] == kTimestampKey) {
