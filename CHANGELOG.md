@@ -1,5 +1,35 @@
 # Journal des versions
 
+## Local 0.11.0-rc.1+usb.3 — 2026-11-10
+
+- Automatic selection at Start: `auto PORT VID PID` chooses USB if the selected phone is present, otherwise the
+  original wireless path. The choice is fixed until Stop/Start; cable changes do not switch a running service.
+- USB: cached device descriptor and early claim of our own fresh AOA device close the observed race with BMW's
+  vmostAuxInUSB. No detach, reset, takeover or BMW service stop is added. An already-owned accessory can still
+  require unplug/replug before Start.
+- PC: real supervisor process tests cover startup modes, fixed choice after cable changes, Stop, recovery, lock
+  inheritance and invalid probes; original AA fixtures still pass. Native 146 startup/fake-USB tests also pass.
+- Car: installed two custom AA binaries plus the auto setting with original backups and verified root RO. Actual
+  absent-USB startup selected wireless; after the claim fix, ordinary iDrive startup with USB produced TLS, decoded
+  video and user-confirmed image/controls, with no AA TCP connection. The working session was left running.
+
+
+## Local candidate 0.11.0-rc.1+usb.1 — 2026-11-10
+
+- PC: explicit USB/AOA byte transport, preserving the existing TLS session and all channel handlers. The selected
+  phone alone receives vendor control requests 51/52/53; a fresh accessory must appear on the same physical port.
+- PC: packet buffering, bounded partial I/O, cancellation, reconnect budget and interface release; no kernel driver
+  detachment, device reset, set-configuration, BMW service restart, or phone hotspot change.
+- PC: optional root-owned `usb-phone` selection file lets the existing iDrive supervisor launch USB instead of WPP/TCP.
+  Music/navigation audio remain on BMW Bluetooth, as in the installed release. HMI plugin and video decoder unchanged.
+- Car, X3 / 002_146: protocol 2 AOA from 04e8:6860 to 18d1:2d01 on port 3-1. Real USB TLS/discovery passed;
+  the bounded display test decoded 2,123 frames with 0 dropped. User confirmed image, iDrive, Bluetooth audio,
+  microphone and hotspot still enabled. Clean release/exit, no AA TCP connection observed.
+- Car limitation: a released accessory can be claimed by BMW vmostAuxInUSB. Restart then requires unplug/replug;
+  no takeover or BMW service stop was attempted. Active-stream unplug recovery, sustained stability and installation
+  remain unvalidated. This is a separate experimental candidate, not an installed release.
+
+
 Tous les changements notables de ce projet. Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/),
 versions selon [SemVer](https://semver.org/lang/fr/).
 

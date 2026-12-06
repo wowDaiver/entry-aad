@@ -264,6 +264,7 @@ static void advertisementCases() {
     assert(!evo::refreshAdvertisement(bt, reader));
     failUuid = false;
 }
+#ifndef ENTRY_AAD_SUPERVISOR_FAKES_ONLY
 int main() {
     const uint8_t generic[] = {1, 0x11, 1, 1, 0x11, 1};
     const std::vector<uint8_t> genericPair(generic, generic + 6);
@@ -303,3 +304,4 @@ int main() {
         "PASS supervisor: actual BMW and generic preflight, exact child snapshot, saved pairs reloaded/restored, "
         "partial failures and busy/third-party refusals");
 }
+#endif

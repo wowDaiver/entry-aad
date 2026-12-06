@@ -53,6 +53,12 @@ __pycache__/
 !/tools/verify_core.py
 !/tools/verify_repo.py
 !/tools/verify_wireless.py
+!/tools/check_usb_candidate.py
+!/tools/build_usb_candidate.py
+!/tools/check_usb_library.cpp
+!/tools/run_usb_candidate.sh
+!/tools/with_aa_lock.cpp
+!/tools/install_usb_auto.sh
 
 # The build image is rebuilt from the Dockerfile; its wrapper is ours to keep
 /toolchain/test/
