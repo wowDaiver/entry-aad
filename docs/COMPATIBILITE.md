@@ -80,3 +80,26 @@ cas, un redémarrage de l'iDrive rétablit le Bluetooth.
 | Wi-Fi indisponible | Le service s'arrête avec un message |
 
 Ces protections sont testées sur PC, jamais sur une autre voiture que celle de référence.
+
+## Flèches sur le compteur G01 / logiciel 146
+
+Essai du 12 novembre 2026 : le compteur accepte le premier modèle de route du graphe capturé,
+mais refuse le deuxième (méthode `0x000E`, modèle `0x27000001`, réponse `0x26`). Les dix-sept
+requêtes précédentes réussissent ; ce n'est pas un refus systématique du client ni de la langue.
+
+Le fichier `/var/local/data/AA/kombi-single-maneuver`, lu au démarrage du service, sélectionne
+un graphe fermé pour le prochain changement de direction : un texte, une route, les modèles du
+manœuvre 0, sa liste et l'état de guidage. Il ne crée pas les routes et textes supplémentaires
+du trajet enregistré. Le démarrage comporte 14 requêtes sans voies ; le prochain manœuvre et
+sa distance réutilisent les mêmes modèles et positions. Sans ce fichier, le graphe historique
+reste sélectionné.
+
+Le service corrigé a été installé avec sauvegarde de l'original, puis le root a été vérifié en
+lecture seule. Les 14 requêtes ont été acceptées ; l'utilisateur a confirmé les flèches avec
+Google Maps **et Yandex Maps**. La disparition des flèches à la fin du trajet et son acquittement
+sont présents dans le journal. Un long trajet, les changements successifs de manœuvre et les
+voies n'ont pas encore été validés en roulant. La signification OEM exacte de `0x26` reste inconnue.
+
+Pour revenir à la version précédente, arrêter AA, restaurer le binaire original sauvegardé et
+l'état précédent du fichier de sélection, puis redémarrer AA. Les sauvegardes et le script
+d'installation/restauration restent dans le kit local de diagnostic, hors du dépôt public.

@@ -58,7 +58,8 @@ bool Arrows::Output::cancel(std::string* why) {
 
 Arrows::Arrows(const ArrowsConfig& config)
     : config_(config),
-      graph_(config_.handle, config_.guide.hideBar ? 255 : RouteGraph::kTemplateBar),
+      graph_(config_.handle, config_.guide.hideBar ? 255 : RouteGraph::kTemplateBar,
+             access(evo::contract::kKombiSingle, F_OK) == 0),
       link_(config_.clusterAddress, config_.clusterPort),
       output_(*this),
       guide_(graph_, output_, config_.guide),
@@ -104,6 +105,8 @@ void Arrows::start(BmwProbe probe) {
     probe_ = probe;
     link_.armEmergencyCancel(graph_);
     const GuideSettings& s = config_.guide;
+    ELOG(kTag, "route graph: %s", access(evo::contract::kKombiSingle, F_OK) == 0
+                                      ? "single maneuver (G01 compatibility)" : "captured multi-road route");
     ELOG(kTag,
          "cluster/HUD arrows %s; KOMBI %s:%u handle 0x%X, approach %g mi, bar %s, BMW-guidance yield %s, lanes %s, "
          "in-place %d",
