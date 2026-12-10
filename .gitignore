@@ -7,6 +7,13 @@
 !/.githooks/
 !/.github/
 !/.gitignore
+!/.agents/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/bmw-entrynav2/
+/.agents/skills/bmw-entrynav2/*
+!/.agents/skills/bmw-entrynav2/SKILL.md
 !/CHANGELOG.en.md
 !/CHANGELOG.md
 !/CODE_OF_CONDUCT.md

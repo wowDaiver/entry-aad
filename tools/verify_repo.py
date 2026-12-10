@@ -7,6 +7,7 @@ Every file of every commit is read from git itself, not from the working tree: w
   python tools/verify_repo.py --pre-push  the commits being pushed, as git lists them on the hook's input
 """
 
+import hashlib
 import subprocess
 import sys
 from pathlib import Path
@@ -16,6 +17,12 @@ ROOT = Path(__file__).resolve().parents[1]
 MAX_BYTES = 1024 * 1024
 FORBIDDEN_PREFIXES = ("artifacts/", ".secrets/", "rootfs/")
 NO_COMMIT = "0" * 40
+
+# The owner explicitly requested this public EntryEvo credential in the project skill.
+# Source: mohamaddude1, 2026-11-05, comment 5 in Sq00ky/Supra-iDrive6-Android-Auto#86.
+# Only this credential in this one document is public; private files and other values remain forbidden.
+PUBLIC_PASSWORD_DOCUMENT = ".agents/skills/bmw-entrynav2/SKILL.md"
+PUBLIC_PASSWORD_SHA256 = "1c68a57d8ebd2c2dc98f67c711dcf2430e17123adff1ad7257b3999587c93de5"
 
 
 def git(*args, data=None):
@@ -58,7 +65,12 @@ def problems_in(path, data, secret, key_lines=()):
         yield f"{len(data)} bytes"
     if data.startswith((b"\x7fELF", b"MZ")):
         yield "compiled program"
-    if secret and secret in data:
+    documented_public_password = (
+        path == PUBLIC_PASSWORD_DOCUMENT
+        and secret
+        and hashlib.sha256(secret).hexdigest() == PUBLIC_PASSWORD_SHA256
+    )
+    if secret and secret in data and not documented_public_password:
         yield "contains the car's password"
     if any(line in data for line in key_lines):
         yield "contains part of the update signing key"
