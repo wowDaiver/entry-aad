@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """The explicitly public skill credential must not relax private-data checks."""
 
 import importlib.util
