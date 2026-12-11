@@ -32,10 +32,20 @@ Sans boîtier, sans remplacer aucun fichier BMW, et mises à jour par clé USB.
   graphe optionnel limité à la prochaine manœuvre. Le fichier `/var/local/data/AA/kombi-single-maneuver`, s'il est déjà
   présent, l'active au prochain démarrage d'Android Auto. En son absence, le graphe complet reste le réglage par défaut.
   [Compatibilité et configuration](docs/COMPATIBILITY.md#arrows-on-the-g01-cluster--software-146).
-- **Installation par ENET/SSH.** L'archive ARM du fork est non signée. La mise à jour par clé USB exige la signature
-  du projet d'origine. [Versions du fork](https://github.com/wowDaiver/entry-aad/releases).
-- **Tableau de bord natif VehicleTelemetry.** Le code et les instructions d'installation sont sur la branche de télémétrie.
-  [Projet VehicleTelemetry](https://github.com/wowDaiver/entry-aad/tree/feat/vehicle-telemetry/development/vehicle-telemetry).
+- **Installation par ENET/SSH.** L'archive Android Auto du fork est non signée. La mise à jour par clé USB exige la
+  signature du projet d'origine. [Android Auto 1.0.1-custom](https://github.com/wowDaiver/entry-aad/releases/tag/v1.0.1-custom).
+
+## VehicleTelemetry
+
+VehicleTelemetry est un tableau de bord iDrive indépendant pour le logiciel EntryNav2 `002_146_002`. Il affiche les
+températures du moteur et de la boîte, le régime, la vitesse, la charge moteur, le couple, la puissance calculée, la
+charge de la batterie, le frein de stationnement et la récupération d'énergie. Son service de diagnostic interne lit
+les valeurs prises en charge des calculateurs DDE et EGS sans y écrire. Il peut fonctionner avec Android Auto et
+dispose de sa propre licence GPL-3.0-or-later.
+[VehicleTelemetry 1.0.1-telemetry](https://github.com/wowDaiver/entry-aad/releases/tag/v1.0.1-telemetry) ·
+[Code source et compatibilité](https://github.com/wowDaiver/entry-aad/tree/feat/vehicle-telemetry/development/vehicle-telemetry).
+
+Les [règles de nommage des paquets](docs/PACKAGE-NAMING.md) s'appliquent aux deux versions.
 
 ## Fonctions
 

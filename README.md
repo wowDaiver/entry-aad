@@ -31,10 +31,19 @@ English · [Français](README.fr.md)
   optional single-maneuver route graph that upstream removed. An existing `/var/local/data/AA/kombi-single-maneuver`
   file enables it on the next Android Auto start. Other installations use the full route graph by default.
   [Compatibility and setup](docs/COMPATIBILITY.md#arrows-on-the-g01-cluster--software-146).
-- **Installation over ENET/SSH.** The fork's ARM package is unsigned. The iDrive USB updater requires the upstream
-  signature. [Fork releases](https://github.com/wowDaiver/entry-aad/releases).
-- **Optional native VehicleTelemetry dashboard.** Its source and installation instructions are on the telemetry branch.
-  [VehicleTelemetry project](https://github.com/wowDaiver/entry-aad/tree/feat/vehicle-telemetry/development/vehicle-telemetry).
+- **Installation over ENET/SSH.** The fork's Android Auto package is unsigned. The iDrive USB updater requires the
+  upstream signature. [Android Auto 1.0.1-custom](https://github.com/wowDaiver/entry-aad/releases/tag/v1.0.1-custom).
+
+## VehicleTelemetry
+
+VehicleTelemetry is a separately installed iDrive dashboard for EntryNav2 firmware `002_146_002`. It shows engine
+and gearbox temperatures, RPM, speed, engine load, torque and calculated power, battery charge, parking brake and
+recuperation. Its internal diagnostics worker reads supported DDE and EGS values without writing to either ECU.
+It can run alongside Android Auto and has its own GPL-3.0-or-later license.
+[VehicleTelemetry 1.0.1-telemetry](https://github.com/wowDaiver/entry-aad/releases/tag/v1.0.1-telemetry) ·
+[Source and compatibility](https://github.com/wowDaiver/entry-aad/tree/feat/vehicle-telemetry/development/vehicle-telemetry).
+
+The [package naming rules](docs/PACKAGE-NAMING.md) cover both releases.
 
 ## Features
 
