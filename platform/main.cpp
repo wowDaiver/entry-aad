@@ -8,6 +8,9 @@
 // the USB half of a wired one in usb_loop.
 // clang-format off
 #include "alps_spp.hpp"
+#include "car_brand.hpp"
+#include "car_series.hpp"
+#include "driver_side.hpp"
 #include "evo_ap.hpp"
 #include "evo_video.hpp"
 #include "evo_touch.hpp"
@@ -27,6 +30,7 @@
 #include "tcp_server.hpp"
 #include "usb_accessory.hpp"
 #include "crash_handler.hpp"
+#include <atomic>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
@@ -35,13 +39,15 @@
 // clang-format on
 
 namespace {
-volatile sig_atomic_t quit = 0;
+// Set by the signal handler and by the iDrive app's "quit" (control thread), read by the main loop and the vMOST
+// thread. A lock-free atomic may be stored from a signal handler, and is safe between threads (a volatile is not).
+static_assert(ATOMIC_INT_LOCK_FREE == 2, "the stop flag is set from a signal handler: it must be lock-free");
+std::atomic<int> quit(0);
 void onSignal(int) {
     quit = 1;
 }
 // This car's fixed values, observed working on the car. There are no runtime settings.
-const unsigned kSppInstance = 0;  // Alps SPP instance of the head unit
-const uint16_t kAaPort = 50000;   // TCP port told to the phone during the Bluetooth handshake
+const uint16_t kAaPort = 50000;  // TCP port told to the phone during the Bluetooth handshake
 const unsigned kMaxLimitSeconds = 180;
 
 // Unsigned number from a command-line argument (decimal or 0x hex), at most max.
@@ -71,12 +77,24 @@ bool alpsReady(evo::SppSnapshotReader& reader, unsigned instance, const AlpsBase
     char expected[32];
     snprintf(expected, sizeof(expected), "%d", reader.pid());
     evo::SppSlotSnapshot slot;
-    bool ok = pid && identity && pair && instance == 0 && !strcmp(expected, pid) && reader.identity() == identity &&
-              reader.read(instance, slot) && evo::snapshotMatchesBaseline(slot, pair);
+    bool ok = pid && identity && pair && evo::aaSlotAllowed(instance) && !strcmp(expected, pid) &&
+              reader.identity() == identity && reader.read(instance, slot) && evo::snapshotMatchesBaseline(slot, pair);
     if (!ok) {
         ELOG("Main", "Alps state changed since aa-supervisor saved it: start refused");
     }
     return ok;
+}
+const unsigned kBmwAppsSlot = 0;  // BMW Apps' own SPP slot, left to it while Android Auto is on slot 5
+// For the [WifiLink] lines: whether a phone holds BMW Apps' link. Only reads, through the snapshot reader.
+bool readAppsSlot(void* user, evo::AppsSlot& out) {
+    evo::SppSlotSnapshot slot;
+    if (!static_cast<evo::SppSnapshotReader*>(user)->read(kBmwAppsSlot, slot)) {
+        return false;
+    }
+    out.connected = slot.connected;
+    out.state = slot.state;
+    out.transport = slot.transportState;
+    return true;
 }
 // The Bluetooth half of a wireless start: the SPP data interface, then the Android Auto UUID, each step checked
 // against the Alps state aa-supervisor saved. False when the service must stop.
@@ -119,6 +137,7 @@ void usage(const char* argv0) {
         "  --run         register the Android Auto UUID and open the TCP server (50000)\n"
         "Options of --run, given by aa-supervisor:\n"
         "  --configure-spp        allow setting 0x6203 to 1 when needed\n"
+        "  --spp-instance N       the Alps SPP slot aa-supervisor chose: 5, or 0 (default) where 5 is not started\n"
         "  --usb                  the phone comes over a USB cable: no Bluetooth, Wi-Fi or TCP server\n"
         "  --usb-port PORT        with --usb: the only USB port to watch (1-1, 3-1.2); every port otherwise\n"
         "  --no-video             no picture\n"
@@ -127,14 +146,68 @@ void usage(const char* argv0) {
         "  --alps-pid P --alps-start S --uuid-pair HEX   Alps state saved by aa-supervisor, checked before each step\n",
         argv0);
 }
+
+// The brand the iDrive app read in the car's coding (car_brand.hpp). Without the file (an older app), a BMW.
+aa::CarBrand readCarBrand() {
+    aa::CarBrand brand = aa::CarBrand::kBmw;
+    FILE* f = fopen(evo::contract::kBrandFile, "re");
+    char line[16] = {0};
+    const bool read = f && fgets(line, sizeof(line), f) && aa::parseCarBrand(line, brand);
+    if (f) {
+        fclose(f);
+    }
+    if (!read) {
+        ELOG("Main", "brand not read from %s: BMW", evo::contract::kBrandFile);
+    }
+    return brand;
+}
+
+// The driver's side the iDrive app read in the car's coding (driver_side.hpp). Without the file (an older app, or a
+// coding that says nothing sure), left.
+aa::DriverPosition readCodedDriverSide() {
+    bool right = false;
+    FILE* f = fopen(evo::contract::kDriverSideFile, "re");
+    char line[16] = {0};
+    const bool read = f && fgets(line, sizeof(line), f) && aa::parseDriverSide(line, right);
+    if (f) {
+        fclose(f);
+    }
+    if (read) {
+        ELOG("Main", "driver side coded in the car: %s", aa::driverSideName(right));
+    } else {
+        ELOG("Main", "driver side not read from %s: left", evo::contract::kDriverSideFile);
+    }
+    return right ? aa::DriverPosition::kRight : aa::DriverPosition::kLeft;
+}
+// The series the iDrive app read in the car's coding (car_series.hpp), into out (6 bytes). Without the file (an older
+// app, or a coding that says nothing sure), empty: "iDrive".
+void readCarSeries(char* out) {
+    out[0] = 0;
+    FILE* f = fopen(evo::contract::kSeriesFile, "re");
+    char line[16] = {0};
+    const bool read = f && fgets(line, sizeof(line), f) && aa::parseCarSeries(line, out);
+    if (f) {
+        fclose(f);
+    }
+    if (read) {
+        ELOG("Main", "series coded in the car: %s (told to the phone as its model)", out);
+    } else {
+        ELOG("Main", "series not read from %s: the phone is told iDrive", evo::contract::kSeriesFile);
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
+    // No closeInheritedFds() here: libxsvideo opens /dev/kmsg in its constructor, before main(), and logs its errors
+    // there; closing it would hand its number to our next socket. The supervisor, our only parent, already closed
+    // what it inherited and opens nothing without close-on-exec.
+    evo::kombi::initBmwGuidanceThreading();
     bool run = false, monitor = false, introspect = false, configure = false, video = true, service = false;
     bool usb = false;
     const char* usbPort = nullptr;
     const char* inputArg = nullptr;
     unsigned long limitSeconds = 0;
+    unsigned long sppInstance = evo::kAaFallbackSlot;
     AlpsBaseline baseline = {nullptr, nullptr, nullptr};
     for (int i = 1; i < argc; ++i) {
         const char* value = i + 1 < argc ? argv[i + 1] : nullptr;
@@ -143,6 +216,12 @@ int main(int argc, char** argv) {
             ++i;
         } else if (!strcmp(argv[i], "--limit-seconds") && value) {
             if (!parseNumber(value, kMaxLimitSeconds, limitSeconds) || !limitSeconds) {
+                usage(argv[0]);
+                return 2;
+            }
+            ++i;
+        } else if (!strcmp(argv[i], "--spp-instance") && value) {
+            if (!parseNumber(value, evo::kAaSlot, sppInstance) || !evo::aaSlotAllowed(sppInstance)) {
                 usage(argv[0]);
                 return 2;
             }
@@ -189,7 +268,7 @@ int main(int argc, char** argv) {
     signal(SIGINT, onSignal);
     signal(SIGTERM, onSignal);
     signal(SIGHUP, onSignal);
-    const unsigned instance = kSppInstance;
+    const unsigned instance = static_cast<unsigned>(sppInstance);
     if (!run) {
         evo::AlpsSppLink bt;
         bt.setMonitorOnly(true);
@@ -222,17 +301,63 @@ int main(int argc, char** argv) {
     }
     const bool guarded = !usb && (limitSeconds || service);  // Alps baseline/child snapshot checks
     setenv("XDG_RUNTIME_DIR", "/run/system/0", 0);           // read by the Wayland library (picture, volume pill)
+    // The panel's size, read from the compositor: the phone's canvas and the part of it that is shown follow it.
+    aa::DisplayPlan display;
+    if (video) {
+        evo::EvoIlm ilm;
+        uint32_t panelWidth = 0, panelHeight = 0;
+        // Wireless: never the 1920x1080 canvas. Over the car's 2.4 GHz access point, a phone asked for it closed
+        // the session at the video setup, and 1280x720 works (#180). A larger panel gets 1280x720 stretched.
+        const uint32_t largestCanvas = usb ? 3 : 2;
+        if (!ilm.screenSize(panelWidth, panelHeight) ||
+            !aa::planDisplay(panelWidth, panelHeight, display, largestCanvas)) {
+            ELOG("Main", "screen size unreadable or larger than 1920x1080 (%ux%u): no picture possible", panelWidth,
+                 panelHeight);
+            return 1;
+        }
+        ELOG("Main", "screen %ux%u: the phone is asked for %ux%u%s", display.width, display.height, display.canvasWidth,
+             display.canvasHeight, display.reference() ? "" : " (a size not tried on the reference car)");
+        if (display.scaled()) {
+            ELOG("Main", "wireless: its top-left %ux%u is stretched to the panel, touches scaled by %.3f",
+                 display.shownWidth, display.shownHeight, display.touchScale());
+        }
+    }
+    const aa::CarBrand brand = readCarBrand();
+    display.hiddenSide = aa::surroundSide(brand, display.shownWidth);
+    if (display.hiddenSide) {
+        ELOG("Main",
+             "%s: the round surround hides %u columns on each side, the phone keeps its UI inside (%ux%u, touches "
+             "shifted by %u)",
+             aa::brandName(brand), display.hiddenSide, display.phoneWidth(), display.phoneHeight(),
+             display.leftInset());
+    }
     evo::ServiceApp app(kAaPort, video, &quit);
+    app.videoConfig.setDisplay(display.canvasWidth, display.canvasHeight, display.width, display.height,
+                               display.shownWidth, display.shownHeight);
+    app.videoConfig.holdCloseFrames = !usb;  // pairs come from the Wi-Fi's bursts, not the cable
+    app.session.setDisplay(display);
+    app.session.setCarMake(aa::brandName(brand));
+    app.session.setCodedDriverSide(readCodedDriverSide());
+    static char series[6];  // kept for the session's whole life
+    readCarSeries(series);
+    app.session.setCodedModel(series[0] ? series : nullptr);
     app.usbPort = usbPort ? usbPort : "";
     app.session.setTouchForwarding(input == evo::INPUT_FORWARD);
-    app.session.setVehicleFile(evo::contract::kVehicle);  // the car's model and year, written at installation
-    app.session.setSoftwareVersion(ENTRY_AAD_VERSION);    // the file VERSION, given by the Makefile
+    app.session.setCarFuel(evo::CarVehicle::fuelQuery, &app.vehicle);  // its engine type
+    app.session.setSoftwareVersion(ENTRY_AAD_VERSION);                 // the file VERSION, given by the Makefile
     // Declared after app: destroyed (and joined) before the session their callbacks post to.
     evo::EvoTouch touch;
+    touch.setPhoneDisplay(display.leftInset(), display.phoneWidth(), display.phoneHeight(), display.touchScale());
     evo::EvoKnob knob;
     evo::EvoControl control;
+    const bool logsKept = access(evo::contract::kMaintenance, F_OK) == 0;
+    // The menu's "Sound through Android Auto (experimental)" box. Unticked: nothing of car_audio runs.
+    const bool phoneAudio = access(evo::contract::kPhoneAudio, F_OK) == 0;
+    const char* const media = phoneAudio
+                                  ? "media over Android Auto once the car allows it, else the BMW Bluetooth source"
+                                  : "media over the BMW Bluetooth source";
     if (usb) {
-        ELOG("Main", "USB cable: no Bluetooth change, no Wi-Fi, no TCP server; media over the BMW Bluetooth source");
+        ELOG("Main", "USB cable: no Bluetooth change, no Wi-Fi, no TCP server; %s", media);
     } else {
         std::string source;
         if (!evo::loadAccessPoint(app.ap, source)) {
@@ -240,11 +365,11 @@ int main(int argc, char** argv) {
             return 1;
         }
         app.server.setHotspotAddress(app.ap.ip);  // listening address and the subnet a phone must come from
-        if (access(evo::contract::kMaintenance, F_OK) == 0) {
-            app.wifiLink.enable("wlan0");  // logs are kept: the Wi-Fi link's quality goes into them
+        if (logsKept) {
+            app.wifiLink.enable("wlan0");  // the Wi-Fi link's quality goes into them
         }
-        ELOG("Main", "access point read from %s; TCP %s:%u; media over the BMW Bluetooth source", source.c_str(),
-             app.ap.ip.c_str(), static_cast<unsigned>(kAaPort));
+        ELOG("Main", "access point read from %s; TCP %s:%u; %s", source.c_str(), app.ap.ip.c_str(),
+             static_cast<unsigned>(kAaPort), media);
     }
     app.server.setConnectionCallback(evo::ServiceApp::connected, &app);
     app.session.setDisconnectCallback(evo::ServiceApp::ended, &app);
@@ -254,24 +379,57 @@ int main(int argc, char** argv) {
     app.session.setMicRequestCallback(evo::ServiceApp::micRequest, &app);
     app.mic.start(evo::ServiceApp::micData, &app);  // optional: without it the Assistant just hears nothing
     app.session.setNavStatusCallback(evo::ServiceApp::navStatus, &app);
-    app.kombi.start(evo::kombi::probeBmwGuidance);  // HUD/cluster arrows; the BMW navigation always wins
+    app.session.setMediaMetadataCallback(evo::ServiceApp::mediaMetadata, &app);
+    app.session.setCarGuidanceStop(evo::ServiceApp::bmwGuidanceStop, &app);  // the phone's guidance stops the BMW's
+    if (phoneAudio) {
+        // Each session asks whether the car takes the phone's sound; without the box, never: Bluetooth, as always.
+        app.session.setAudioPath(evo::CarAudio::pathQuery, evo::CarAudio::onAudio, &app.carAudio,
+                                 evo::CarAudio::takenQuery);
+        if (input == evo::INPUT_OFF) {
+            app.carAudio.refuseStart("the iDrive controller's vMOST reader does not run (--input off)");
+        }
+    }
+    app.kombi.attachMost(&app.kombiMost);  // F-series: the cluster's MOST fields, through the controller reader
+    app.kombiOffers.open();                // the KOMBI's port as it announces it; unreadable: the G20's 30502
+    app.kombi.attachOffers(&app.kombiOffers);
+    // HUD/cluster arrows; the BMW navigation wins over them, and its guidance stops for the phone's
+    // (bmw-guidance-keep).
+    app.kombi.start(evo::kombi::probeBmwGuidance, evo::kombi::stopBmwGuidance);
     evo::CarGpsReader carGps;
     evo::CarGpsFeed gpsFeed;
-    gpsFeed.logSource();
+    gpsFeed.keepLogs(logsKept);  // the wheel speed's changes, one line each
+    gpsFeed.logSource(evo::codedNavigationVariant());
     app.session.postCarLocation(carGps.poll(aa::locationClockMs()));
     if (!usb && !app.server.start()) {
         return 1;
     }
     evo::SppSnapshotReader alpsReader;
-    if (guarded && (!alpsReader.open() || !alpsReady(alpsReader, instance, baseline))) {
-        return 1;
+    if (guarded) {
+        unsigned long expectedAlpsPid = 0;
+        bool opened = false;
+        if (baseline.alpsPid && parseNumber(baseline.alpsPid, 0x7fffffffUL, expectedAlpsPid)) {
+            opened = alpsReader.open(static_cast<int>(expectedAlpsPid));
+        } else {
+            const int alpsUid = evo::queryAlpsServiceUid();  // as the supervisor's openAlps: that user, else all
+            opened = alpsUid >= 0 && alpsReader.open(0, alpsUid);
+            if (!opened) {
+                alpsReader.close();
+                opened = alpsReader.open();
+            }
+        }
+        if (!opened || !alpsReady(alpsReader, instance, baseline)) {
+            return 1;
+        }
+    }
+    if (guarded && instance != kBmwAppsSlot) {
+        app.wifiLink.setAppsProbe(readAppsSlot, &alpsReader);  // same thread as the refreshes that use the reader
     }
     if (input != evo::INPUT_OFF) {
         app.knob = &knob;  // before the control thread, which reads it ("call" command)
     }
     // The state file is read by the iDrive app (hmiapp/).
     if (service &&
-        !control.start(evo::contract::kControlPort, evo::contract::kStateFile, evo::ServiceApp::command, &app)) {
+        !control.start(evo::contract::kControlName, evo::contract::kStateFile, evo::ServiceApp::command, &app)) {
         return 1;
     }
     if (usb) {
@@ -290,7 +448,7 @@ int main(int argc, char** argv) {
         }
         ELOG("Main",
              "volume: pill over AA from the first level received (before that: picture dimmed %u ms); driving mode: "
-             "picture aside %u ms after %u ms; NAV/MEDIA/COM = AA apps, MENU/MAP/OPTION = iDrive",
+             "picture aside %u ms after %u ms; NAV/MAP/MEDIA/COM = AA apps, MENU/OPTION = iDrive",
              evo::kVolumePeekMs, evo::kDriveModeShowMs, evo::kDriveModeDelayMs);
         if (video && !app.pill.start(evo::kPillSurfaceId, app.videoConfig.layerId, app.videoConfig.displayWidth,
                                      app.videoConfig.displayHeight)) {
@@ -298,10 +456,27 @@ int main(int argc, char** argv) {
         }
         knob.setVolumeCallback(evo::ServiceApp::volumeEvent, &app);
         knob.setVolumeLevelCallback(evo::ServiceApp::volumeLevel, &app);
+        knob.setAudioButtonCallback(evo::ServiceApp::audioButton, &app);
         knob.setHardKeyCallback(evo::ServiceApp::hardKey, &app);
         knob.setAppKeyCallback(evo::ServiceApp::appKey, &app);
+        knob.setMediaCallback(evo::ServiceApp::mediaKey, &app);
         {
-            FILE* f = fopen(evo::contract::kDayNightFile, "r");
+            // The car's key coding, read by the iDrive app inside iDrive (controller_layout.hpp). Without it (an older
+            // app), the G-style table.
+            FILE* f = fopen(evo::contract::kControllerFile, "re");
+            char line[128] = {0};
+            aa::ControllerCoding coding = aa::defaultControllerCoding();
+            if (f && fgets(line, sizeof(line), f) && aa::parseControllerCoding(line, coding)) {
+                knob.setCoding(coding);
+            } else {
+                ELOG("Main", "controller coding not read from %s: G-style keys", evo::contract::kControllerFile);
+            }
+            if (f) {
+                fclose(f);
+            }
+        }
+        {
+            FILE* f = fopen(evo::contract::kDayNightFile, "re");
             int v = 0;  // written by the iDrive app (CDS)
             if (f) {
                 if (fscanf(f, "daynight %d", &v) == 1) {
@@ -310,6 +485,25 @@ int main(int argc, char** argv) {
                 fclose(f);
             }
         }
+        knob.addPeer(&app.kombiMost);
+        app.carAudio.keepLogs(logsKept);  // the maintenance profile: the exchange with the car step by step
+        if (phoneAudio && app.carAudio.start(evo::ServiceApp::audioLoss, &app)) {
+            knob.addPeer(&app.carAudio);  // the car's routes for the phone's sound, asked on the same connection
+            knob.setTrackKeys(evo::CarAudio::musicOnRoute, &app.carAudio);  // the wheel's tracks, while it plays
+            // What CARPLAY tells iDrive while the music is on its route: which way iDrive skips, and its answers.
+            app.carPlaySource.setMusicQuery(evo::CarAudio::musicOnRoute, &app.carAudio);
+            app.carPlaySource.setRockerRelease(evo::EvoKnob::rockerRelease, &knob);
+            // The phone's track details on iDrive's CarPlay source: the cluster's list and the head-up display.
+            app.carPlaySource.showTrackDetails(true);
+            knob.addPeer(&app.carPlaySource);
+        }
+        // The car's engine type, gear, parking brake, odometer, outside temperature and tank for the phone, and its
+        // wheel speed where the car's position goes to the phone.
+        static_assert(evo::EvoKnob::kMaxPeers >= 4,
+                      "the cluster's fields, the sound's routes, CarPlay's source and the vehicle block");
+        app.vehicle.readWheelSpeed(evo::carGpsPresent());
+        app.vehicle.keepLogs(logsKept);  // the maintenance profile: a line at each change of a reading
+        knob.addPeer(&app.vehicle);
         if (!knob.start(input, evo::ServiceApp::knobEvent, &app)) {
             ELOG("Main", "controller unavailable for this run");
         }
@@ -323,12 +517,15 @@ int main(int argc, char** argv) {
     }
     bool failed = false;
     const uint32_t startedMs = evo::monoMs();
+    bool paceRunning = false;  // logs kept: the phone's longest silence and the frame gaps, every 10 s of a session
+    uint32_t paceMs = 0;
     evo::AdvertisementSchedule advertisement(service ? 60000 : 0);
     while (!quit) {
         if (limitSeconds && evo::monoMs() - startedMs >= limitSeconds * 1000) {
             break;
         }
-        app.session.postCarLocation(gpsFeed.next(carGps));
+        app.session.postCarLocation(gpsFeed.next(carGps, app.vehicle.wheelSpeed()));
+        app.session.postCarReadings(app.vehicle.readings());  // nothing known without the controller reader
         const evo::ServiceApp::Turn turn = app.turn(service);
         failed = turn.failed;
         // Inputs reach the phone only while its picture covers the screen; otherwise they stay with iDrive.
@@ -339,15 +536,53 @@ int main(int argc, char** argv) {
         if (turn.focusMsg && turn.active) {
             app.session.postVideoFocus(turn.focusMsg == 1);
         }
+        // One guidance at a time, as iDrive keeps it with CarPlay: while the BMW navigation guides (the arrows' watch),
+        // the phone's navigation focus is the car's and iDrive's map key stays with iDrive. A BMW guidance stopped for
+        // the phone's ends there too: the key goes back to the phone, as iDrive's goes back to CarPlay's maps.
+        const bool bmwGuides = app.kombi.bmwGuiding();
+        knob.setMapToIdrive(bmwGuides);
+        app.session.postCarGuidance(bmwGuides);
+        if (app.kombi.takeBmwKept()) {
+            app.session.postCarKeptGuidance();
+        }
         app.wifiLink.turn(evo::monoMs(), turn.active);
+        if (logsKept) {
+            // Wireless or USB: how long the phone went without sending anything. It pings and reports its media
+            // every second while it projects, so several seconds here are a link that stalled, whatever the cause.
+            // Then the video frames that came right behind the previous one, and how many were held (Wi-Fi only):
+            // whether this car gets them in pairs (FrameGap).
+            const uint32_t nowMs = evo::monoMs();
+            if (!turn.active) {
+                paceRunning = false;
+            } else if (!paceRunning) {
+                paceRunning = true;
+                paceMs = nowMs;
+                app.session.takeLongestSilenceMs();  // the start of the session is not a silence
+                app.video.takeFrameGaps();
+            } else if (nowMs - paceMs >= 10000) {
+                const evo::FrameGapStats gaps = app.video.takeFrameGaps();
+                // With the sound box, the music's acks the car gave before playing it (core/played_acks.hpp).
+                char music[48] = "";
+                if (phoneAudio) {
+                    snprintf(music, sizeof(music), "; music: %u acked by force", app.session.takeForcedAcks());
+                }
+                ELOG("Session",
+                     "in %u s: the phone's longest silence %u ms; video: %u frames, %u within %u ms of the previous "
+                     "one, %u held (longest %u ms)%s",
+                     (nowMs - paceMs + 500) / 1000, app.session.takeLongestSilenceMs(), gaps.frames, gaps.early,
+                     evo::kFrameGapMs, gaps.held, gaps.longestHoldMs, music);
+                paceMs = nowMs;
+            }
+        }
         if (service) {
-            control.writeState(turn.active ? "connected" : "connecting", turn.onScreen ? 1 : 0);
+            // 1: on screen; 2: connected and aside, waiting for the iDrive app's "show" (hmiapp/service_state.hpp).
+            control.writeState(turn.active ? "connected" : "connecting", turn.onScreen ? 1 : (turn.asks ? 2 : 0));
         }
         if (failed) {
             break;
         }
         if (guarded && turn.idleForAdvert && advertisement.due(evo::monoMs() - startedMs)) {
-            failed = !app.refreshAdvertisementIfIdle(service, alpsReader);
+            failed = !app.refreshAdvertisementIfIdle(service, alpsReader, instance);
             if (failed) {
                 break;
             }
@@ -365,11 +600,15 @@ int main(int argc, char** argv) {
     control.stop();     // state file removed: the iDrive app shows "Android Auto" again
     app.server.stop();  // join the accept thread before stopping its last session
     app.session.stop();
+    app.carAudio.stop();  // after the reader gave the car's routes back (knob.stop) and the session posting to it
     app.video.stop();
+    app.kombi.stop();
+    evo::kombi::closeBmwGuidance();
     app.bt.stop();
     if (input != evo::INPUT_OFF) {
         touch.summary();
         knob.summary();
+        app.vehicle.summary();
     }
     bool firstFrame = app.video.firstFrameSeen();
     ELOG("Main",

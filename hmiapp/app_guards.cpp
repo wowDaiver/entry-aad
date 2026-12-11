@@ -5,13 +5,15 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../platform/service_contract.hpp"
 #include "app_log.hpp"
+#include "guard_file.hpp"
+#include "mono_clock.hpp"
 #include "service_link.hpp"
 
 namespace evo {
@@ -19,13 +21,46 @@ namespace app {
 
 namespace {
 
-const long kAutostartDelayS = 30;
+// 30 s until 0.13.0-rc.17: close to a minute before Android Auto showed (#203). The supervisor's preflight waits up to
+// 2 minutes for Bluetooth and the hotspot; on an F52 whose service started 22 s after the unit, the Bluetooth stack was
+// readable and wland switched the hotspot on at 24 s, and Android Auto was ready at 31 s.
+const long kAutostartDelayS = 10;
 const int kBootGuardMax = 3;
 const long kBootGuardWindowS = 15 * 60;
 const int kCrashGuardMax = 3;  // starts without 2 min of uptime before the app turns itself off
+// Only loads this recent count: three short trips over days are not a crash loop, and turned the app off until someone
+// removed the file over SSH (#4).
+const long kCrashGuardWindowS = 15 * 60;
 const long kStableAfterS = 120;
+// A run that goes on this long after loading the app, or after its automatic start, did not end because of it: the
+// load or the start no longer counts (guard_file.hpp). Each wake-up of a parked car (#261) lasted about a minute, the
+// automatic start coming 10 s after iDrive's; an iDrive brought down by the app went down within seconds.
+const long kLoadLivedAfterS = 30;
+const long kAutostartLivedAfterS = 15;
 
-bool g_autostartDone = false, g_stableMarked = false;
+bool g_autostartDone = false, g_stableMarked = false, g_loadLived = false, g_autostartLived = false;
+long g_autostartAt = 0;  // monotonic seconds when the automatic start launched the service, 0 before
+
+// This start of the unit, as the kernel names it ("" when it cannot be read): the guards tell the events of this start
+// from those of earlier ones.
+const char* bootId() {
+    static char id[kBootIdMax] = "";
+    static bool read = false;
+    if (!read) {
+        read = true;
+        FILE* f = fopen("/proc/sys/kernel/random/boot_id", "re");
+        if (f) {
+            if (fgets(id, sizeof(id), f)) {
+                id[strcspn(id, "\n")] = '\0';
+            }
+            fclose(f);
+        }
+        if (!validBootId(id)) {
+            id[0] = '\0';
+        }
+    }
+    return id;
+}
 
 bool fileExists(const char* p) {
     struct stat st;
@@ -51,34 +86,16 @@ void setSwitch(const char* what, const char* path, bool on, const char* content)
     close(fd);
 }
 
+// Both guards count on the date, not on the monotonic clock (mono_clock.hpp): the starts they count can be in
+// different runs of the unit, and that clock starts again at each. Each line also names the unit's start it was
+// written in (bootId), and is marked once its run lasted (markRunLived).
 bool bootGuardAllows() {
-    time_t now = time(nullptr);
-    long t[8];
     int n = 0;
-    FILE* f = fopen(contract::kBootGuard, "r");
-    if (f) {
-        long v;
-        while (n < 8 && fscanf(f, "%ld", &v) == 1) {
-            if (v <= now && now - v < kBootGuardWindowS) {
-                t[n++] = v;
-            }
-        }
-        fclose(f);
-    }
-    if (n >= kBootGuardMax) {
+    if (!guardTurn(contract::kBootGuard, static_cast<long>(time(nullptr)), kBootGuardWindowS, kBootGuardMax, bootId(),
+                   &n)) {
         alog("autostart SKIPPED by the bootloop guard (%d starts within %ld min): use Start in the menu", n,
              kBootGuardWindowS / 60);
         return false;
-    }
-    f = fopen(contract::kBootGuard, "w");
-    if (f) {
-        for (int i = 0; i < n; ++i) {
-            fprintf(f, "%ld\n", t[i]);
-        }
-        fprintf(f, "%ld\n", static_cast<long>(now));
-        fflush(f);
-        fsync(fileno(f));
-        fclose(f);
     }
     return true;
 }
@@ -94,37 +111,42 @@ bool appDisabled() {
 }
 
 // ---- crash guard (HMI crash loop protection) ------------------------------------------------------------------------
-// create() appends one line; 2 minutes later the status poll deletes the file. kCrashGuardMax lines = the HMI went
-// down that many times shortly after loading us: create() then refuses (iDrive starts without the app).
+// create() adds one line; 30 s later the status poll marks it lived, 2 minutes later it deletes the file.
+// kCrashGuardMax counted lines of the last kCrashGuardWindowS (not lived, or of this start of the unit) = the HMI went
+// down that many times shortly after loading us: create() then refuses (iDrive starts without the app), until those
+// loads are older.
 bool crashGuardAllows() {
-    int lines = 0;
-    FILE* f = fopen(contract::kAppGuard, "r");
-    if (f) {
-        char b[64];
-        while (fgets(b, sizeof(b), f)) {
-            ++lines;
-        }
-        fclose(f);
-    }
-    if (lines >= kCrashGuardMax) {
+    int n = 0;
+    if (!guardTurn(contract::kAppGuard, static_cast<long>(time(nullptr)), kCrashGuardWindowS, kCrashGuardMax, bootId(),
+                   &n)) {
         alog(
-            "crash guard: the HMI restarted %d times shortly after loading this app: app turned off. "
-            "Remove %s after checking the logs, then restart the unit.",
-            kCrashGuardMax, contract::kAppGuard);
+            "crash guard: the HMI restarted %d times within %ld min, each time shortly after loading this app: app "
+            "turned off. It loads again at an iDrive start once these are %ld min old; to load it at once, remove %s "
+            "after checking the logs, then restart the unit.",
+            n, kCrashGuardWindowS / 60, kCrashGuardWindowS / 60, contract::kAppGuard);
         return false;
-    }
-    f = fopen(contract::kAppGuard, "a");
-    if (f) {
-        fprintf(f, "%ld\n", static_cast<long>(time(nullptr)));
-        fflush(f);
-        fsync(fileno(f));
-        fclose(f);
     }
     return true;
 }
 
-void resetGuardsWhenStable(time_t initTime) {
-    if (!g_stableMarked && initTime && time(nullptr) - initTime >= kStableAfterS) {
+void markRunLived(long initTime) {
+    const long now = monoSeconds();
+    if (!g_loadLived && initTime && now - initTime >= kLoadLivedAfterS) {
+        g_loadLived = true;
+        if (!markGuardLived(contract::kAppGuard, bootId())) {
+            alog("crash guard: %s could not be updated (errno %d)", contract::kAppGuard, errno);
+        }
+    }
+    if (!g_autostartLived && g_autostartAt && now - g_autostartAt >= kAutostartLivedAfterS) {
+        g_autostartLived = true;
+        if (!markGuardLived(contract::kBootGuard, bootId())) {
+            alog("autostart guard: %s could not be updated (errno %d)", contract::kBootGuard, errno);
+        }
+    }
+}
+
+void resetGuardsWhenStable(long initTime) {
+    if (!g_stableMarked && initTime && monoSeconds() - initTime >= kStableAfterS) {
         g_stableMarked = true;
         unlink(contract::kAppGuard);  // the HMI has been up 2 min with us: not a crash loop
         unlink(contract::kBootGuard);
@@ -133,8 +155,8 @@ void resetGuardsWhenStable(time_t initTime) {
 }
 
 // ---- start automatically (with a bootloop guard) --------------------------------------------------------------------
-void serviceAutostart(time_t initTime) {
-    if (g_autostartDone || !initTime || time(nullptr) - initTime < kAutostartDelayS) {
+void serviceAutostart(long initTime) {
+    if (g_autostartDone || !initTime || monoSeconds() - initTime < kAutostartDelayS) {
         return;
     }
     g_autostartDone = true;
@@ -150,6 +172,7 @@ void serviceAutostart(time_t initTime) {
         return;
     }
     alog("autostart: launching the service");
+    g_autostartAt = monoSeconds();
     launchService();
 }
 
@@ -161,10 +184,15 @@ bool autostartOn() {
     return fileExists(contract::kAutostart);
 }
 
+// One of the menu's checkboxes changed: what it was, and what its file says now.
+static void logToggle(const char* name, bool before, bool after) {
+    alog("menu: %s %s -> %s", name, before ? "on" : "off", after ? "on" : "off");
+}
+
 void toggleAutostart() {
     bool on = autostartOn();
     setSwitch("autostart", contract::kAutostart, !on, "1\n");
-    alog("menu: start automatically %s -> %s", on ? "on" : "off", autostartOn() ? "on" : "off");
+    logToggle("start automatically", on, autostartOn());
 }
 
 bool usbCableOn() {
@@ -174,7 +202,42 @@ bool usbCableOn() {
 void toggleUsbCable() {
     bool on = usbCableOn();
     setSwitch("USB cable", contract::kUsb, !on, "");  // empty: every USB port, as `touch` leaves it
-    alog("menu: USB cable %s -> %s", on ? "on" : "off", usbCableOn() ? "on" : "off");
+    logToggle("USB cable", on, usbCableOn());
+}
+
+bool phoneGpsOn() {
+    return fileExists(contract::kPhoneGps);
+}
+
+void togglePhoneGps() {
+    const bool on = phoneGpsOn();
+    setSwitch("phone's GPS", contract::kPhoneGps, !on, "");  // empty, as `touch` leaves it
+    logToggle("phone's GPS", on, phoneGpsOn());
+}
+
+bool phoneAudioOn() {
+    return fileExists(contract::kPhoneAudio);
+}
+
+void togglePhoneAudio() {
+    const bool on = phoneAudioOn();
+    setSwitch("Android Auto sound", contract::kPhoneAudio, !on, "");  // empty, as `touch` leaves it
+    logToggle("Android Auto sound", on, phoneAudioOn());
+}
+
+bool keepLogsOn() {
+    return fileExists(contract::kMaintenance);
+}
+
+void toggleKeepLogs() {
+    const bool on = keepLogsOn();
+    if (on) {
+        alog("menu: keep logs off: the app's log stops here");  // the last line, written while still on
+    }
+    setSwitch("keep logs", contract::kMaintenance, !on, "");
+    if (!on) {
+        alog("menu: keep logs on: the service's log starts with its next start");
+    }
 }
 
 }  // namespace app

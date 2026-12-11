@@ -22,26 +22,35 @@
 //   service_link   the supervisor /opt/aa/aa-supervisor, control messages, the service's state, the stop sequence
 //   car_signals    gear, phone calls, day/night and driving mode from the car's CDS
 //   hold_machine   iDrive kept on the blank state while Android Auto is on screen (pure, tested on the PC)
-//   pending_restart  the restart the USB checkbox asks for while Android Auto runs (pure, tested on the PC)
+//   pending_restart  the restart the USB cable or phone's GPS checkbox asks for while Android Auto runs (pure, tested)
+// The menu also keeps the logs (maintenance profile), copies them onto a USB stick (platform/log_copy.hpp) and updates
+// Android Auto from one (update_flow.hpp, platform/update_install.hpp).
 // Uninstall: delete the plugin folder and reboot.
+#include <cxxabi.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "../platform/log_copy.hpp"
+#include "../platform/media_recall.hpp"
 #include "../platform/service_contract.hpp"
 #include "app_guards.hpp"
 #include "app_log.hpp"
 #include "bmw_framework.hpp"
 #include "car_signals.hpp"
 #include "hold_machine.hpp"
+#include "idrive_coding.hpp"
+#include "idrive_touch.hpp"
 #include "mono_clock.hpp"
 #include "pending_restart.hpp"
 #include "rhmi_ids.hpp"
 #include "service_link.hpp"
 #include "service_state.hpp"
+#include "update_flow.hpp"
 
 namespace evo {
 namespace app {
@@ -53,7 +62,7 @@ const unsigned kSpinMs = 200;
 
 bmw::PluginApp* g_app = nullptr;     // created by HmiMain3D, until destroyed
 bmw::PluginApp* g_runApp = nullptr;  // initialized, until finalized: the posted tasks run while it is set
-time_t g_initTime = 0;
+long g_initTime = 0;                 // monoSeconds() when onInit ran
 
 // ---- the hold (hmiapp/hold_machine.hpp): iDrive's focus in, iDrive events and control messages out ------------------
 class AppHoldIo : public HoldIo {
@@ -63,35 +72,94 @@ public:
             g_app->triggerEvent(event);
         }
     }
+    void ownPopup(bool open) override {
+        if (g_app) {
+            g_app->triggerEvent(kEvOwnPopup, bmw::Parcel(open));
+        }
+    }
     void send(const char* message) override { sendToService(message); }
     void log(const char* line) override { alog("%s", line); }
     ServiceState readService() override { return readServiceState(); }
-    // The one delay read from a date, the file's: 2 s, between the service writing it and this app seeing it.
-    bool appKeyAge(long* seconds) override {
+    // The only delays read from a date, the files': a few seconds between the service writing one and this app
+    // seeing it. Negative when the car's date moved back since: the hold machine takes it as not recent.
+    bool appKeyAge(long* seconds) override { return fileAge(contract::kAppKeyFile, seconds); }
+    void removeAppKey() override { unlink(contract::kAppKeyFile); }
+    bool hardKeyAge(long* seconds) override { return fileAge(contract::kHardKeyFile, seconds); }
+
+private:
+    static bool fileAge(const char* path, long* seconds) {
         struct stat st;
-        if (stat(contract::kAppKeyFile, &st) != 0) {
+        if (stat(path, &st) != 0) {
             return false;
         }
         *seconds = static_cast<long>(time(nullptr) - st.st_mtime);
         return true;
     }
-    void removeAppKey() override { unlink(contract::kAppKeyFile); }
 };
 AppHoldIo g_holdIo;
 HoldMachine g_hold(g_holdIo);
 
+// ---- iDrive's touchscreen, switched off for iDrive while Android Auto is on screen (hmiapp/idrive_touch.hpp)
+// ----------
+// Turned from iDrive's page handler, the status poll and onFinalize: one at a time.
+pthread_mutex_t g_touchMu = PTHREAD_MUTEX_INITIALIZER;
+class TouchLock {
+public:
+    TouchLock() { pthread_mutex_lock(&g_touchMu); }
+    ~TouchLock() { pthread_mutex_unlock(&g_touchMu); }
+
+private:
+    TouchLock(const TouchLock&);
+    TouchLock& operator=(const TouchLock&);
+};
+TouchSwitchHolder g_touch;
+bool g_pageVisible = false;  // state 13 visible, as its handler last said
+int g_touchPortKept = -1;    // asked once per iDrive start: 1 kept by iDrive, 0 shared with the service
+bool touchPortKeptOnce() {
+    if (g_touchPortKept < 0) {
+        g_touchPortKept = touchPortKept() ? 1 : 0;
+        alog("iDrive touchscreen port %s", g_touchPortKept
+                                               ? "kept by iDrive: iDrive's touch is off while Android Auto is "
+                                                 "on screen"
+                                               : "shared with the service: iDrive's touch left as it is");
+    }
+    return g_touchPortKept == 1;
+}
+
 // iDrive's focus on the blank state, our menu or its Help page, handed to the hold machine.
 bool onAaFocus(void*, const bmw::Parcel& p) {
-    g_hold.aaFocus(parcelBool(p));
+    try {
+        g_hold.aaFocus(parcelBool(p));
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+        alog("exception in onAaFocus");
+    }
     return true;
 }
 bool onAaVisible(void*, const bmw::Parcel& p) {
-    g_hold.aaVisible(parcelBool(p), monoSeconds());
+    try {
+        const bool visible = parcelBool(p);
+        g_hold.aaVisible(visible, monoSeconds());
+        TouchLock lock;
+        g_pageVisible = visible;
+        g_touch.shown(visible, &touchPortKeptOnce);
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+        alog("exception in onAaVisible");
+    }
     return true;
 }
 bool menuFocus(unsigned state, const bmw::Parcel& p) {
-    const bool focused = parcelBool(p);
-    g_hold.menuFocus(state, focused, monoSeconds(), monoMs());
+    try {
+        const bool focused = parcelBool(p);
+        g_hold.menuFocus(state, focused, monoSeconds(), monoMs());
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+        alog("exception in menuFocus");
+    }
     return true;
 }
 bool onMenuFocus(void*, const bmw::Parcel& p) {
@@ -107,20 +175,27 @@ bool g_spinWanted = false, g_spinRunning = false;
 unsigned g_spinFrame = 0;
 
 void spinRun(void*) {
-    bmw::PluginApp* app = g_runApp;
-    if (!app) {
+    try {
+        bmw::PluginApp* app = g_runApp;
+        if (!app) {
+            g_spinRunning = false;
+            return;
+        }
+        if (!g_spinWanted) {
+            bmw::ImageID icon(kImgEntryIcon);
+            app->updateModel(kEntryImageModel, icon);
+            g_spinRunning = false;
+            return;
+        }
+        bmw::ImageID frame(kImgSpinFirst + (g_spinFrame++ % kSpinFrames));
+        app->updateModel(kEntryImageModel, frame);
+        postRunnable(app, g_spinRunnable, kSpinMs);
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
         g_spinRunning = false;
-        return;
+        alog("exception in spinRun");
     }
-    if (!g_spinWanted) {
-        bmw::ImageID icon(kImgEntryIcon);
-        app->updateModel(kEntryImageModel, icon);
-        g_spinRunning = false;
-        return;
-    }
-    bmw::ImageID frame(kImgSpinFirst + (g_spinFrame++ % kSpinFrames));
-    app->updateModel(kEntryImageModel, frame);
-    postRunnable(app, g_spinRunnable, kSpinMs);
 }
 
 void setConnectingAnimation(bmw::PluginApp* app, bool on) {
@@ -142,13 +217,18 @@ bool g_settingsShown = false;
 void showSettings(bmw::PluginApp* app) {
     app->updateModel(kAutostartModel, autostartOn());
     app->updateModel(kUsbCableModel, usbCableOn());
+    app->updateModel(kPhoneGpsModel, phoneGpsOn());
+    app->updateModel(kPhoneAudioModel, phoneAudioOn());
+    app->updateModel(kKeepLogsModel, keepLogsOn());
     g_settingsShown = true;
 }
-PendingRestart g_restart;  // the USB checkbox changed while Android Auto ran
+PendingRestart g_restart;  // a checkbox the service reads at its start (USB cable, GPS, sound) changed while it ran
+// "Update from USB stick" (hmiapp/update_flow.hpp): a press checks the stick; a second one installs.
+UpdateFlow g_update;
 
 bool guardedByOverlay(const char* what) {
     ServiceState d = readServiceState();
-    if (d.pid > 0 && d.overlay) {
+    if (d.onScreen()) {
         alog("%s ignored: Android Auto is on screen (stray knob input)", what);
         return true;
     }
@@ -170,235 +250,632 @@ void startServiceOrShow() {
         alog("start: service starting (%s): waiting for it", d.state);
     } else {
         g_restart.cancel();
+        g_update.cancelRestart();
         launchService();
     }
 }
 
 bool onStartRow(void*, const bmw::Parcel&) {
-    alog("menu: Start (raAction %u)", kActStart);
-    if (stopInProgress()) {
-        alog("start ignored: a stop is in progress");
-        return true;
+    try {
+        if (!g_runApp) {
+            return true;
+        }
+        alog("menu: Start (raAction %u)", kActStart);
+        if (stopInProgress()) {
+            alog("start ignored: a stop is in progress");
+            return true;
+        }
+        forgetBootGuard();
+        // Connected: the row reads "Open Android Auto" (the same path as the old direct entry, validated on the car).
+        if (readyToShow(readServiceState())) {
+            g_hold.showAndHold("Open row", monoSeconds());
+            return true;
+        }
+        startServiceOrShow();
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+        alog("exception in onStartRow");
     }
-    forgetBootGuard();
-    // Connected: the row reads "Open Android Auto". Same path as the direct entry button (entry-direct), validated on
-    // the car.
-    if (readyToShow(readServiceState())) {
-        g_hold.showAndHold("Open row", monoSeconds());
-        return true;
-    }
-    startServiceOrShow();
     return true;
 }
 
 bool onStopRow(void*, const bmw::Parcel&) {
-    alog("menu: Stop (raAction %u)", kActStop);
-    g_restart.cancel();  // stopped by hand: it stays stopped
-    if (stopInProgress() || guardedByOverlay("stop")) {
-        return true;
+    try {
+        if (!g_runApp) {
+            return true;
+        }
+        alog("menu: Stop (raAction %u)", kActStop);
+        g_restart.cancel();  // stopped by hand: it stays stopped
+        g_update.cancelRestart();
+        if (stopInProgress() || guardedByOverlay("stop")) {
+            return true;
+        }
+        beginStop();
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+        alog("exception in onStopRow");
     }
-    beginStop();
     return true;
 }
 
 // Entry button "Android Auto" (iDrive Media menu): the app's menu, so Stop never requires Android Auto on screen;
 // its first row opens Android Auto. Android Auto starts if it is not running (it comes up by itself once connected).
-// With the entry-direct file: as CarPlay's, connected -> Android Auto on screen at once.
 bool onEntry(void* self, const bmw::Parcel&) {
-    bmw::PluginApp* app = static_cast<bmw::PluginApp*>(self);
-    ServiceState d = readServiceState();
-    alog("entry: Android Auto selected (service %s, pid %d)", d.state, d.pid);
-    if (access(contract::kEntryDirect, F_OK) == 0 && readyToShow(d)) {
-        g_hold.showAndHold("entry button", monoSeconds());
-        return true;
-    }
-    app->triggerEvent(kEvOpenMenu);
-    if (d.pid == 0 && !stopInProgress()) {
-        forgetBootGuard();
-        startServiceOrShow();
+    try {
+        if (!g_runApp || !self) {
+            return true;
+        }
+        bmw::PluginApp* app = static_cast<bmw::PluginApp*>(self);
+        ServiceState d = readServiceState();
+        alog("entry: Android Auto selected (service %s, pid %d)", d.state, d.pid);
+        app->triggerEvent(kEvOpenMenu);
+        if (d.pid == 0 && !stopInProgress()) {
+            forgetBootGuard();
+            startServiceOrShow();
+        }
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+        alog("exception in onEntry");
     }
     return true;
 }
 
 bool onAutostartToggle(void*, const bmw::Parcel&) {
-    if (guardedByOverlay("start automatically")) {
-        if (g_runApp) {
-            showSettings(g_runApp);  // the checkbox flipped on screen: show the unchanged setting again
+    try {
+        if (!g_runApp) {
+            return true;
         }
-        return true;
-    }
-    toggleAutostart();
-    if (g_runApp) {
+        if (guardedByOverlay("start automatically")) {
+            showSettings(g_runApp);  // the checkbox flipped on screen: show the unchanged setting again
+            return true;
+        }
+        toggleAutostart();
         showSettings(g_runApp);
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+        alog("exception in onAutostartToggle");
     }
     return true;
 }
 
-// Wireless or USB cable: chosen here and nowhere else, never guessed from what is plugged in (a passenger's
-// phone on charge must not take Android Auto over). The service reads the choice at its start: one that runs is
-// stopped, and started again by the status poll once nothing of it is left.
-bool onUsbCableToggle(void*, const bmw::Parcel&) {
-    if (!guardedByOverlay("USB cable")) {
-        toggleUsbCable();
-        if (stopInProgress()) {
-            if (g_restart.asked()) {
-                g_restart.ask(monoSeconds());  // changed again during its own restart
-            }
-        } else if (readServiceState().pid != 0) {
-            alog("menu: link changed while Android Auto runs: stopping it, then starting it again");
-            beginStop();
-            g_restart.ask(monoSeconds());
+// A setting the service reads at its start changed: one that runs is stopped, and started again by the status poll
+// once nothing of it is left.
+void restartForSetting(const char* what) {
+    if (stopInProgress()) {
+        if (g_restart.asked()) {
+            g_restart.ask(monoSeconds());  // changed again during its own restart
         }
+    } else if (readServiceState().pid != 0) {
+        alog("menu: %s changed while Android Auto runs: stopping it, then starting it again", what);
+        beginStop();
+        g_restart.ask(monoSeconds());
     }
-    if (g_runApp) {
+}
+
+// Wireless or USB cable: chosen here and nowhere else, never guessed from what is plugged in (a passenger's
+// phone on charge must not take Android Auto over).
+bool onUsbCableToggle(void*, const bmw::Parcel&) {
+    try {
+        if (!g_runApp) {
+            return true;
+        }
+        if (!guardedByOverlay("USB cable")) {
+            toggleUsbCable();
+            restartForSetting("link");
+        }
         showSettings(g_runApp);  // the setting as it is now, changed or not
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+        alog("exception in onUsbCableToggle");
     }
     return true;
+}
+
+// The car's position or the phone's own GPS: Android Auto takes the car's when it is offered, and on some cars it
+// wanders at a stop (#265). The service decides what it offers the phone at its start.
+bool onPhoneGpsToggle(void*, const bmw::Parcel&) {
+    try {
+        if (!g_runApp) {
+            return true;
+        }
+        if (!guardedByOverlay("phone's GPS")) {
+            togglePhoneGps();
+            restartForSetting("GPS");
+        }
+        showSettings(g_runApp);
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+        alog("exception in onPhoneGpsToggle");
+    }
+    return true;
+}
+
+// The phone's sound over the car's Bluetooth, or played by the car as CarPlay's is (experimental,
+// platform/car_audio.hpp). The service decides what it declares to the phone at its start.
+bool onPhoneAudioToggle(void*, const bmw::Parcel&) {
+    try {
+        if (!g_runApp) {
+            return true;
+        }
+        if (!guardedByOverlay("Android Auto sound")) {
+            togglePhoneAudio();
+            restartForSetting("sound");
+        }
+        showSettings(g_runApp);
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+        alog("exception in onPhoneAudioToggle");
+    }
+    return true;
+}
+
+// "Keep logs": the maintenance profile's file, so the logs need no SSH either.
+bool onKeepLogsToggle(void*, const bmw::Parcel&) {
+    try {
+        if (!g_runApp) {
+            return true;
+        }
+        if (!guardedByOverlay("keep logs")) {
+            toggleKeepLogs();
+        }
+        showSettings(g_runApp);
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+        alog("exception in onKeepLogsToggle");
+    }
+    return true;
+}
+
+// "Copy logs to USB stick": the button's text says what happens, then what came of it, for kCopyResultS.
+const long kCopyResultS = 15;
+unsigned g_copyText = kTextCopyLogs;
+long g_copyShownAt = 0;
+
+void showCopyText(bmw::PluginApp* app, unsigned text) {
+    if (text != g_copyText) {
+        bmw::TextID id(text);
+        app->updateModel(kCopyLogsModel, id);
+        g_copyText = text;
+    }
+    g_copyShownAt = monoSeconds();
+}
+
+unsigned copyResultText(int code) {
+    if (code == static_cast<int>(LogCopyResult::kCopied)) {
+        return kTextCopied;
+    }
+    if (code == static_cast<int>(LogCopyResult::kNoStick)) {
+        return kTextNoStick;
+    }
+    if (code == static_cast<int>(LogCopyResult::kNothingToCopy)) {
+        return kTextNoLogs;
+    }
+    return kTextCopyFailed;
+}
+
+bool onCopyLogs(void*, const bmw::Parcel&) {
+    try {
+        if (!g_runApp) {
+            return true;
+        }
+        alog("menu: copy logs (raAction %u)", kActCopyLogs);
+        if (guardedByOverlay("copy logs") || logCopyRunning()) {
+            return true;
+        }
+        if (startLogCopy()) {
+            showCopyText(g_runApp, kTextCopying);
+        } else {
+            showCopyText(g_runApp, kTextCopyFailed);
+        }
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+        alog("exception in onCopyLogs");
+    }
+    return true;
+}
+
+void pollLogCopy(bmw::PluginApp* app) {
+    const int ended = logCopyEnded(monoSeconds());
+    if (ended != -1) {
+        showCopyText(app, copyResultText(ended));
+    } else if (g_copyText != kTextCopyLogs && g_copyText != kTextCopying &&
+               monoSeconds() - g_copyShownAt >= kCopyResultS) {
+        showCopyText(app, kTextCopyLogs);
+    }
+}
+
+// The update button (g_update, above): its text as shown.
+unsigned g_updateText = kTextUpdate;
+
+// Android Auto runs, or its supervisor is still giving the Bluetooth back; and whether the unit may restart now.
+UpdateFlow::Car updateCar(const ServiceState& d, long now, bool probeSupervisor, bool waitLaunchCooldown) {
+    UpdateFlow::Car car;
+    car.androidAuto = stopInProgress() || d.pid != 0 || (probeSupervisor && supervisorRunning()) ||
+                      (waitLaunchCooldown && launchCoolingDown(now));
+    car.mayRestart = !callActive() && lastGear() != kReverseGear;
+    return car;
+}
+
+void updateStep(bmw::PluginApp* app, UpdateFlow::Step step) {
+    const long now = monoSeconds();
+    if (step == UpdateFlow::kStartCheck && !startUpdate(false)) {
+        g_update.startFailed(now);
+    } else if (step == UpdateFlow::kStartInstall && !startUpdate(true)) {
+        g_update.startFailed(now);
+    } else if (step == UpdateFlow::kStopAndroidAuto) {
+        alog("update: stopping Android Auto before the install");
+        g_restart.cancel();
+        beginStop();
+    }
+    holdServiceStarts(g_update.holdsAndroidAuto());
+    // Only once nothing of Android Auto is left: asked for while its supervisor still gave the Bluetooth back, the
+    // start was refused and Android Auto stayed stopped.
+    const PendingRestart::Turn restart = g_update.takeRestart();
+    if (restart == PendingRestart::kStart) {
+        alog("update: nothing installed, Android Auto has stopped: starting it again");
+        forgetBootGuard();
+        launchService();
+    } else if (restart == PendingRestart::kGiveUp) {
+        alog("update: nothing installed, Android Auto still there after %ld s: left as it is", kRestartGiveUpS);
+    }
+    if (app && g_update.text() != g_updateText) {
+        bmw::TextID id(g_update.text());
+        app->updateModel(kUpdateModel, id);
+        g_updateText = g_update.text();
+    }
+}
+
+bool onUpdate(void*, const bmw::Parcel&) {
+    try {
+        if (!g_runApp) {
+            return true;
+        }
+        alog("menu: update from USB stick (raAction %u)", kActUpdate);
+        const ServiceState d = readServiceState();
+        if (d.onScreen()) {
+            alog("update ignored: Android Auto is on screen (stray knob input)");
+            return true;
+        }
+        const long now = monoSeconds();
+        updateStep(g_runApp, g_update.press(now, updateCar(d, now, true, false)));
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+        alog("exception in onUpdate");
+    }
+    return true;
+}
+
+void pollUpdate(bmw::PluginApp* app, const ServiceState& d, long now) {
+    const int ended = updateEnded(now);
+    if (ended != -1) {
+        g_update.ended(ended, now);
+    }
+    const bool probeSupervisor = g_update.needsAndroidAutoState();
+    updateStep(app, g_update.poll(now, updateCar(d, now, probeSupervisor, g_update.restartAsked())));
 }
 
 // ---- the status poll: service state -> entry text, menu rows, hold, stop --------------------------------------------
 AppRunnable g_statusRunnable;
 unsigned g_shownText = kTextDefault;
 unsigned g_shownRow = kTextStart;
+int g_stopShown = -1;
 
 void statusRun(void*) {
     bmw::PluginApp* app = g_runApp;
     if (!app) {
         return;
     }
-    if (!g_settingsShown) {
-        showSettings(app);
+    try {
+        const long now = monoSeconds();
+        reapChildren();
+        if (!g_settingsShown) {
+            showSettings(app);
+        }
+        markRunLived(g_initTime);
+        resetGuardsWhenStable(g_initTime);
+        serviceStop();
+        if (g_restart.asked()) {
+            const bool busy =
+                stopInProgress() || launchCoolingDown(now) || readServiceState().pid != 0 || supervisorRunning();
+            const PendingRestart::Turn restart = g_restart.turn(now, busy);
+            if (restart == PendingRestart::kStart) {
+                alog("setting changed: Android Auto has stopped, starting it again over %s",
+                     usbCableOn() ? "the USB cable" : "wireless");
+                forgetBootGuard();
+                launchService();
+            } else if (restart == PendingRestart::kGiveUp) {
+                alog("setting changed: Android Auto still there after %ld s, not started again (Start in the menu)",
+                     kRestartGiveUpS);
+            }
+        }
+        serviceAutostart(g_initTime);
+        const ServiceState d = readServiceState();
+        bool connecting = !strcmp(d.state, "connecting"), connected = !strcmp(d.state, "connected");
+        unsigned want = connecting ? kTextConnecting : kTextDefault;
+        if (want != g_shownText) {
+            bmw::TextID text(want);
+            app->updateModel(kEntryTextModel, text);
+            alog("entry text -> %u (%s)", want, d.state);
+            g_shownText = want;
+        }
+        setConnectingAnimation(app, connecting);
+        // Menu: "Stop Android Auto" only while it runs; the call state is (re)sent when the phone connects.
+        const int stopWanted = d.pid != 0 ? 1 : 0;
+        if (stopWanted != g_stopShown) {
+            bmw::Parcel visible(stopWanted != 0);
+            app->setProperty(kStopButton, kPropVisible, visible);
+            g_stopShown = stopWanted;
+        }
+        // A (re)started service knows neither: started in reverse, Android Auto would come up over the camera.
+        g_hold.tellService(d);
+        if (takeMediaRecall(contract::kMediaRecallFile, d.pid, static_cast<uint32_t>(monoMs()))) {
+            // Consume even a blocked request: ending a call or leaving reverse must never replay it later.
+            const ServiceState current = readServiceState();
+            if (current.pid == d.pid && current.overlay == 0 && readyToShow(current)) {
+                g_hold.showAndHold("double MEDIA", now);
+            } else {
+                alog("double MEDIA ignored: disconnected, visible, stopping, call or reverse");
+            }
+        }
+        unsigned row = connected ? kTextRowOpen : connecting ? kTextRowConnecting : kTextStart;
+        if (row != g_shownRow) {
+            bmw::TextID text(row);
+            app->updateModel(kStartRowModel, text);
+            alog("start row text -> %u (%s)", row, d.state);
+            g_shownRow = row;
+        }
+        g_hold.poll(d, now);
+        {
+            // Android Auto shown without the blank page (iDrive refused it over one of its screens): iDrive's touch
+            // off all the same, back on when the picture goes (hmiapp/idrive_touch.hpp).
+            TouchLock lock;
+            g_touch.poll(g_pageVisible, d.onScreen(), &touchPortKeptOnce);
+        }
+        pollLogCopy(app);
+        pollUpdate(app, d, now);
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+        alog("exception in statusRun");
     }
-    resetGuardsWhenStable(g_initTime);
-    serviceStop();
-    if (g_restart.asked()) {
-        const bool busy = stopInProgress() || readServiceState().pid != 0 || supervisorRunning();
-        const PendingRestart::Turn restart = g_restart.turn(monoSeconds(), busy);
-        if (restart == PendingRestart::kStart) {
-            alog("link changed: Android Auto has stopped, starting it again over %s",
-                 usbCableOn() ? "the USB cable" : "wireless");
-            forgetBootGuard();
-            launchService();
-        } else if (restart == PendingRestart::kGiveUp) {
-            alog("link changed: Android Auto still there after %ld s, not started again (Start in the menu)",
-                 kRestartGiveUpS);
+    if (g_runApp == app) {
+        try {
+            postRunnable(app, g_statusRunnable, kStatusPollMs);
+        } catch (abi::__forced_unwind&) {
+            throw;  // a thread being cancelled
+        } catch (...) {
+            alog("exception re-posting statusRun");
         }
     }
-    serviceAutostart(g_initTime);
-    ServiceState d = readServiceState();
-    bool connecting = !strcmp(d.state, "connecting"), connected = !strcmp(d.state, "connected");
-    unsigned want = connecting ? kTextConnecting : kTextDefault;
-    if (want != g_shownText) {
-        bmw::TextID text(want);
-        app->updateModel(kEntryTextModel, text);
-        alog("entry text -> %u (%s)", want, d.state);
-        g_shownText = want;
-    }
-    setConnectingAnimation(app, connecting);
-    // Menu: "Stop Android Auto" only while it runs; the call state is (re)sent when the phone connects.
-    static int s_stopShown = -1;
-    const int stopWanted = d.pid != 0 ? 1 : 0;
-    if (stopWanted != s_stopShown) {
-        bmw::Parcel visible(stopWanted != 0);
-        app->setProperty(kStopButton, kPropVisible, visible);
-        s_stopShown = stopWanted;
-    }
-    // A (re)started service knows neither: started in reverse, Android Auto would come up over the camera.
-    g_hold.tellService(d);
-    unsigned row = connected ? kTextRowOpen : connecting ? kTextRowConnecting : kTextStart;
-    if (row != g_shownRow) {
-        bmw::TextID text(row);
-        app->updateModel(kStartRowModel, text);
-        alog("start row text -> %u (%s)", row, d.state);
-        g_shownRow = row;
-    }
-    g_hold.poll(d, monoSeconds());
-    postRunnable(app, g_statusRunnable, kStatusPollMs);
 }
 
 // ---- the car's CDS properties, subscribed once the app runs ---------------------------------------------------------
 AppRunnable g_subRunnable;
 void subscribeRun(void*) {
-    if (!g_runApp) {
-        return;
+    try {
+        if (!g_runApp) {
+            return;
+        }
+        subscribeCarSignals(g_runApp, g_hold);
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+        alog("exception in subscribeRun");
     }
-    subscribeCarSignals(g_runApp, g_hold);
+}
+
+// ---- iDrive's own skip decision (skip_hook.hpp, idrive_coding.cpp) --------------------------------------------------
+// On iDrive's thread, inside its dispatcher: a datagram to the service, which never waits, and one line (50 at most).
+// The service decides whether the phone gets it (the phone's music on the car's sound route).
+unsigned g_skipLogs = 0;
+void onIdriveSkip(int reason) {
+    try {
+        const char* message = skipMessage(reason);
+        const bool told = message && sendToService(message);
+        if (++g_skipLogs <= 50) {
+            if (message) {
+                alog("iDrive skip decision: %s (reason %d), %s", reason == kSkipNext ? "next" : "previous", reason,
+                     told ? "told to the service" : "no service to tell");
+            } else {
+                alog("iDrive skip decision: reason %d (a long push or its end), not sent", reason);
+            }
+        }
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+        alog("exception in onIdriveSkip");
+    }
+}
+
+// ---- the steering wheel's voice key (voice_key.hpp, idrive_coding.cpp) ----------------------------------------------
+// On iDrive's thread, inside its dispatcher: at a press, iDrive's voice dialog set aside while Android Auto is on
+// screen (given back otherwise); the release of a short press then told to the service, which asks the phone for its
+// Assistant. Each event of the voice key logged, 30 at most.
+unsigned g_voiceLogs = 0;
+VoiceKeyPress g_voicePress;
+void onVoiceKey(int event) {
+    try {
+        int atPress = -1;
+        if (event == kVoiceDown) {
+            atPress = voiceKeyDialogAtPress(readServiceState().onScreen());
+        }
+        const bool ask = g_voicePress.onEvent(event, dialogReleaseIsOurs(atPress));
+        const bool told = ask && sendToService("voice");
+        if (++g_voiceLogs <= 30) {
+            alog("steering wheel voice key: %s%s%s%s", voiceKeyEventName(event), atPress >= 0 ? ", " : "",
+                 atPress >= 0 ? dialogAtPressName(atPress) : "",
+                 !ask   ? ""
+                 : told ? ", the Assistant asked of the service"
+                        : ", no service to tell");
+        }
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+        alog("exception in onVoiceKey");
+    }
 }
 
 // ---- the app object -------------------------------------------------------------------------------------------------
 bool appOnInit(bmw::PluginApp* self) {
-    alog("onInit: begin");
-    addAction(self, kActStart, &onStartRow);
-    addAction(self, kActStop, &onStopRow);
-    addAction(self, kActEntry, &onEntry);
-    addAction(self, kActAutostart, &onAutostartToggle);
-    addAction(self, kActUsbCable, &onUsbCableToggle);
-    addStateHandler(self, kMenuState, kHandlerFocus, &onMenuFocus);
-    addStateHandler(self, kHelpState, kHandlerFocus, &onHelpFocus);
-    addStateHandler(self, kAaState, kHandlerFocus, &onAaFocus);
-    addStateHandler(self, kAaState, kHandlerVisible, &onAaVisible);
-    g_initTime = time(nullptr);
-    bool ok = self->onInit();
-    alog("onInit: handlers registered, base onInit -> %d, start automatically %s, USB cable %s", static_cast<int>(ok),
-         autostartOn() ? "on" : "off", usbCableOn() ? "on" : "off");
-    g_runApp = self;
-    makeRunnable(g_subRunnable, &subscribeRun);
-    postRunnable(self, g_subRunnable, 1500);
-    makeRunnable(g_statusRunnable, &statusRun);
-    postRunnable(self, g_statusRunnable, 2000);
-    return ok;
+    try {
+        alog("onInit: begin");
+        addAction(self, kActStart, &onStartRow);
+        addAction(self, kActStop, &onStopRow);
+        addAction(self, kActEntry, &onEntry);
+        addAction(self, kActAutostart, &onAutostartToggle);
+        addAction(self, kActUsbCable, &onUsbCableToggle);
+        addAction(self, kActPhoneGps, &onPhoneGpsToggle);
+        addAction(self, kActPhoneAudio, &onPhoneAudioToggle);
+        addAction(self, kActKeepLogs, &onKeepLogsToggle);
+        addAction(self, kActCopyLogs, &onCopyLogs);
+        addAction(self, kActUpdate, &onUpdate);
+        addStateHandler(self, kMenuState, kHandlerFocus, &onMenuFocus);
+        addStateHandler(self, kHelpState, kHandlerFocus, &onHelpFocus);
+        addStateHandler(self, kAaState, kHandlerFocus, &onAaFocus);
+        addStateHandler(self, kAaState, kHandlerVisible, &onAaVisible);
+        g_initTime = monoSeconds();
+        bool ok = self->onInit();
+        writeIdriveCoding();   // the car's keys, brand and driver's side, for the service
+        readDriveModePopup();  // only logged here: read again at each driving mode change
+        g_touch.set(findTouchSwitch());
+        armSkipHook(&onIdriveSkip);
+        armVoiceKeyHook(&onVoiceKey);
+        alog(
+            "onInit: handlers registered, base onInit -> %d, start automatically %s, USB cable %s, phone's GPS %s, "
+            "Android Auto sound %s",
+            static_cast<int>(ok), autostartOn() ? "on" : "off", usbCableOn() ? "on" : "off",
+            phoneGpsOn() ? "on" : "off", phoneAudioOn() ? "on" : "off");
+        g_runApp = self;
+        makeRunnable(g_subRunnable, &subscribeRun);
+        postRunnable(self, g_subRunnable, 1500);
+        makeRunnable(g_statusRunnable, &statusRun);
+        postRunnable(self, g_statusRunnable, 2000);
+        return ok;
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+        alog("exception in appOnInit");
+        return false;
+    }
 }
 
 void appOnError(bmw::PluginApp*, unsigned code, const bmw::BasicString<char>& text) {
-    const char* s = text.raw();
-    alog("onError %u: %s", code, s ? s : "(null)");
+    try {
+        const char* s = text.raw();
+        alog("onError %u: %s", code, s ? s : "(null)");
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+        alog("exception in appOnError");
+    }
 }
 
 void appOnFinalize(bmw::PluginApp* self) {
-    alog("onFinalize");
-    g_runApp = nullptr;
-    self->onFinalize();
+    try {
+        alog("onFinalize");
+        g_runApp = nullptr;
+        {
+            TouchLock lock;
+            g_touch.release();  // iDrive gets its touchscreen back, whatever was on screen
+        }
+        detachCarSignals();
+        disarmSkipHook();
+        disarmVoiceKeyHook();
+        self->onFinalize();
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+        alog("exception in appOnFinalize");
+    }
 }
 
 bmw::PluginApp* createApp(bmw::IDispatcher& dispatcher, const char* name, const bmw::Bundle& params,
                           const bmw::Bundle& config) {
-    mkdir(contract::kDataDir, 0755);
-    alog("create(name=%s) %s, HMI pid %d", name ? name : "(null)", ENTRY_AA_APP_VERSION, static_cast<int>(getpid()));
-    if (appDisabled() || !crashGuardAllows()) {
+    try {
+        mkdir(contract::kDataDir, 0755);
+        alog("create(name=%s) %s, HMI pid %d", name ? name : "(null)", ENTRY_AA_APP_VERSION,
+             static_cast<int>(getpid()));
+        if (appDisabled() || !crashGuardAllows()) {
+            return nullptr;
+        }
+        if (g_app) {
+            alog("create: already created");
+            return nullptr;
+        }
+        const PluginAppHooks hooks = {&appOnInit, &appOnError, &appOnFinalize};
+        void* base = nullptr;
+        bmw::PluginApp* app = newPluginApp(dispatcher, name, params, config, hooks, &base);
+        if (!app) {
+            alog(
+                "create: bmw::PluginApp's onError / onInit / onFinalize are not where this app expects them (vtable "
+                "%p, another iDrive software?): not created",
+                base);
+            return nullptr;
+        }
+        g_app = app;
+        alog("create: app %p (PluginApp vtable %p)", static_cast<void*>(app), base);
+        return app;
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+        alog("exception in createApp");
         return nullptr;
     }
-    if (g_app) {
-        alog("create: already created");
-        return nullptr;
-    }
-    const PluginAppHooks hooks = {&appOnInit, &appOnError, &appOnFinalize};
-    void* base = nullptr;
-    bmw::PluginApp* app = newPluginApp(dispatcher, name, params, config, hooks, &base);
-    g_app = app;
-    alog("create: app %p (PluginApp vtable %p)", static_cast<void*>(app), base);
-    return app;
 }
 
 void destroyApp(void* app) {
-    alog("destroy(%p)", app);
-    if (!app) {
-        return;
-    }
-    deletePluginApp(app);
-    if (app == g_app) {
-        g_app = nullptr;
+    try {
+        alog("destroy(%p)", app);
+        if (!app) {
+            return;
+        }
+        if (app == g_app) {
+            g_runApp = nullptr;
+            g_app = nullptr;
+            g_spinWanted = false;
+            g_spinRunning = false;
+            g_settingsShown = false;
+            g_shownText = kTextDefault;
+            g_shownRow = kTextStart;
+            g_copyText = kTextCopyLogs;
+            g_updateText = kTextUpdate;
+            g_stopShown = -1;
+            detachCarSignals();
+        }
+        disarmSkipHook();  // before HmiMain3D unloads the library (CAppManager::shutdown: destroy, then free)
+        disarmVoiceKeyHook();
+        deletePluginApp(app);
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+        alog("exception in destroyApp");
     }
 }
 
 __attribute__((constructor)) void libraryLoaded() {
-    mkdir(contract::kDataDir, 0755);
-    Dl_info info;
-    memset(&info, 0, sizeof(info));
-    const char* self =
-        (dladdr(reinterpret_cast<void*>(&libraryLoaded), &info) && info.dli_fname) ? info.dli_fname : "?";
-    alog("library loaded into pid %d from %s, %s; supervisor %s %s", static_cast<int>(getpid()), self,
-         ENTRY_AA_APP_VERSION, contract::kSupervisor,
-         access(contract::kSupervisor, X_OK) == 0 ? "executable" : "MISSING or not executable");
+    try {
+        mkdir(contract::kDataDir, 0755);
+        Dl_info info;
+        memset(&info, 0, sizeof(info));
+        const char* self =
+            (dladdr(reinterpret_cast<void*>(&libraryLoaded), &info) && info.dli_fname) ? info.dli_fname : "?";
+        alog("library loaded into pid %d from %s, %s; supervisor %s %s", static_cast<int>(getpid()), self,
+             ENTRY_AA_APP_VERSION, contract::kSupervisor,
+             access(contract::kSupervisor, X_OK) == 0 ? "executable" : "MISSING or not executable");
+    } catch (abi::__forced_unwind&) {
+        throw;  // a thread being cancelled
+    } catch (...) {
+    }
 }
 
 }  // namespace

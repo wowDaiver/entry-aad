@@ -5,8 +5,10 @@
 
 #include <arpa/inet.h>
 #include <net/if.h>
+#include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -14,19 +16,67 @@
 #include <cstring>
 #include <fstream>
 
+#include "atomic_file.hpp"
 #include "evo_log.hpp"
 #include "evo_process.hpp"
+#include "service_contract.hpp"
 
 namespace evo {
+// One hostapd_cli command on the car's access point (wlan0); false when it could not run or ended in error.
+static bool callHostapd(const std::vector<std::string>& command, std::string& out, int timeoutMs) {
+    std::vector<std::string> args = {"-p", "/var/run/hostapd", "-i", "wlan0"};
+    args.insert(args.end(), command.begin(), command.end());
+    return runCommand("/usr/sbin/hostapd_cli", args, out, timeoutMs);
+}
 static bool queryHostapd(std::string& out) {
-    const char* const cli = "/usr/sbin/hostapd_cli";
-    std::vector<std::string> args;
-    args.push_back("-p");
-    args.push_back("/var/run/hostapd");
-    args.push_back("-i");
-    args.push_back("wlan0");
-    args.push_back("get_config");
-    return runCommand(cli, args, out);
+    return callHostapd(std::vector<std::string>{"get_config"}, out, 2000);
+}
+// RELOAD derives the passphrase's key again: more time than a query.
+static const int kChangeTimeoutMs = 5000;
+static HostapdStart currentHostapdStart() {
+    HostapdStart start;
+    struct stat st;
+    if (stat("/var/run/hostapd/wlan0", &st) == 0) {
+        start.device = st.st_dev;
+        start.inode = st.st_ino;
+        start.known = true;
+    }
+    return start;
+}
+// The hostapd start whose beacon was rebuilt, from its file: kept across the service's processes, gone at power-up.
+static HostapdStart rebuiltStart() {
+    char text[64];
+    const ssize_t n = readRegularTextFile(contract::kUapsdBeaconFile, text, sizeof(text) - 1, true);
+    HostapdStart start;
+    if (n > 0) {
+        parseHostapdStart(std::string(text, static_cast<size_t>(n)), start);
+    }
+    return start;
+}
+// One caller at a time: the wireless loop and a phone's connection both come here.
+static pthread_mutex_t gApMutex = PTHREAD_MUTEX_INITIALIZER;
+UapsdOffer withdrawAccessPointUapsd(bool (*stopping)(void*), void* user, bool again) {
+    struct Lock {
+        Lock() { pthread_mutex_lock(&gApMutex); }
+        ~Lock() { pthread_mutex_unlock(&gApMutex); }
+    } lock;
+    const HostapdStart now = currentHostapdStart();
+    const UapsdOffer offer =
+        withdrawUapsd([](const std::vector<std::string>& command,
+                         std::string& reply) { return callHostapd(command, reply, kChangeTimeoutMs); },
+                      [stopping, user]() { return stopping(user); }, !again && now.same(rebuiltStart()), now.known);
+    if (now.known &&
+        (offer == UapsdOffer::kWithdrawn || offer == UapsdOffer::kRejoined || offer == UapsdOffer::kReloadUnanswered)) {
+        const std::string text = formatHostapdStart(now);
+        if (!writeAtomicFile(contract::kUapsdBeaconFile, text.data(), text.size())) {
+            ELOG("AccessPoint", "%s not written: the next service process may rebuild the beacon again",
+                 contract::kUapsdBeaconFile);
+        }
+    }
+    return offer;
+}
+int accessPointHtStations() {
+    return htStations("/sys/kernel/debug/ieee80211");
 }
 static bool macAddress(const std::string& value) {
     if (value.size() != 17) {
@@ -65,7 +115,7 @@ bool loadAccessPoint(aa::ApInfo& out, std::string& source) {
         }
         source = file;
     }
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         return false;
     }

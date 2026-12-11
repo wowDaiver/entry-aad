@@ -7,6 +7,8 @@
 !/.githooks/
 !/.github/
 !/.gitignore
+!/CHANGELOG.en.md
+!/CHANGELOG.fr.md
 !/CHANGELOG.md
 !/CODE_OF_CONDUCT.md
 !/CONTRIBUTING.md
@@ -52,6 +54,7 @@ __pycache__/
 !/tools/verify_binary.py
 !/tools/verify_core.py
 !/tools/verify_repo.py
+!/tools/verify_sdk.py
 !/tools/verify_wireless.py
 
 # The build image is rebuilt from the Dockerfile; its wrapper is ours to keep

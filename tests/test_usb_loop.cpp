@@ -56,6 +56,7 @@ struct Run {
         setup.open = openFake;
         setup.turnMs = 50;
         setup.afterResetMs = 100;
+        setup.returnMs = 200;
         g_refused = 0;
         CHECK(pthread_create(&thread, nullptr, main, this) == 0);
     }
@@ -145,19 +146,97 @@ void onePortOnly() {
     CHECK(phone.opens == 0 && run.host.handed == 0);
 }
 
-// Another program holds the accessory: it is never taken from it, and after 3 resets the phone is left alone.
+// Another program holds the accessory (EBUSY): it is never taken from it, and after 3 resets the phone is left
+// alone. Another claim error (EIO) is handled the same way.
 void heldInterface() {
+    {
+        fake::Bus bus;
+        fake::Phone phone;
+        phone.held = true;
+        g_phones.assign(1, &phone);
+        phone.plug(bus, "1-1");
+        Run run(bus);
+        CHECK(fake::within(15000, [&]() { return phone.count(&fake::Phone::resets) == 3; }));
+        const unsigned started = phone.count(&fake::Phone::started);
+        usleep(1500000);
+        CHECK(phone.count(&fake::Phone::resets) == 3 && phone.count(&fake::Phone::started) <= started + 1);
+        CHECK(run.host.handed == 0 && phone.count(&fake::Phone::releases) == 0);
+        run.end();
+    }
+    {
+        fake::Bus bus;
+        fake::Phone phone;
+        phone.claimErrno = EIO;
+        g_phones.assign(1, &phone);
+        phone.plug(bus, "1-1");
+        Run run(bus);
+        CHECK(fake::within(15000, [&]() { return phone.count(&fake::Phone::resets) == 3; }));
+        const unsigned started = phone.count(&fake::Phone::started);
+        usleep(1000000);
+        CHECK(phone.count(&fake::Phone::resets) == 3 && phone.count(&fake::Phone::started) <= started + 1);
+        CHECK(run.host.handed == 0 && phone.count(&fake::Phone::releases) == 0);
+        run.end();
+    }
+}
+
+// A phone that takes the request to start as an accessory but never becomes one: asked 5 times, then left alone until
+// it is plugged in again, without a reset. Before, it was asked again after each wait, for ever.
+void neverSwitches() {
     fake::Bus bus;
     fake::Phone phone;
-    phone.held = true;
+    phone.staysPut = true;
     g_phones.assign(1, &phone);
     phone.plug(bus, "1-1");
     Run run(bus);
-    CHECK(fake::within(15000, [&]() { return phone.count(&fake::Phone::resets) == 3; }));
-    const unsigned started = phone.count(&fake::Phone::started);
-    usleep(1500000);
-    CHECK(phone.count(&fake::Phone::resets) == 3 && phone.count(&fake::Phone::started) <= started + 1);
-    CHECK(run.host.handed == 0 && phone.count(&fake::Phone::releases) == 0);
+    CHECK(fake::within(5000, [&]() { return phone.count(&fake::Phone::started) == 5; }));
+    usleep(1000000);
+    CHECK(phone.count(&fake::Phone::started) == 5 && phone.count(&fake::Phone::resets) == 0 && run.host.handed == 0);
+    // Plugged in again, at another address: asked again, and this time it switches.
+    phone.set(&fake::Phone::staysPut, false);
+    bus.remove("1-1");
+    phone.address = 30;
+    phone.plug(bus, "1-1");
+    CHECK(run.handed(1) && phone.count(&fake::Phone::started) == 6);
+    run.end();
+}
+
+void quickReplugAfterResetLimit() {
+    fake::Bus bus;
+    fake::Phone held, replacement;
+    held.held = true;
+    replacement.address = 40;
+    g_phones.clear();
+    g_phones.push_back(&held);
+    g_phones.push_back(&replacement);
+    held.plug(bus, "1-1");
+    Run run(bus);
+    CHECK(fake::within(10000, [&]() { return held.count(&fake::Phone::claims) == 40; }));
+    usleep(300000);  // the last held interface reaches the reset limit
+    CHECK(held.count(&fake::Phone::resets) == 3 && run.host.handed == 0);
+    const unsigned opens = held.count(&fake::Phone::opens);
+    usleep(300000);
+    CHECK(held.count(&fake::Phone::opens) == opens);
+    replacement.plug(bus, "1-1", true);
+    CHECK(run.handed(1));
+    CHECK(replacement.count(&fake::Phone::resets) == 1 && replacement.count(&fake::Phone::started) == 1);
+    run.end();
+}
+
+void resetLimitIsPerPort() {
+    fake::Bus bus;
+    fake::Phone first, second;
+    first.held = second.held = true;
+    second.address = 40;
+    g_phones.clear();
+    g_phones.push_back(&first);
+    g_phones.push_back(&second);
+    first.plug(bus, "1-1");
+    Run run(bus);
+    CHECK(fake::within(10000, [&]() { return first.count(&fake::Phone::claims) == 40; }));
+    usleep(300000);
+    second.plug(bus, "1-2", true);
+    CHECK(fake::within(4000, [&]() { return second.count(&fake::Phone::resets) >= 1; }));
+    CHECK(first.count(&fake::Phone::resets) == 3);
     run.end();
 }
 
@@ -191,11 +270,14 @@ int main() {
     otherDevices();
     onePortOnly();
     heldInterface();
+    neverSwitches();
+    quickReplugAfterResetLimit();
+    resetLimitIsPerPort();
     busyService();
     fflush(stdout);
     dup2(console, 1);
     puts(
         "PASS USB loop: switch and hand-over, stale accessory reset, other devices untouched, one port, held "
-        "interface, busy service");
+        "interface, a phone that never switches left alone, busy service");
     return 0;
 }

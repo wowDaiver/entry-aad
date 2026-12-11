@@ -31,7 +31,8 @@ void messages() {
     CHECK(discoveryResponse(Bytes({0x0a})) == Bytes({0x00, 0x06, 0x0a}));
     CHECK(channelOpenResponse() == Bytes({0x00, 0x08, 0x08, 0x00}));
     CHECK(audioFocusResponse(3) == Bytes({0x00, 0x13, 0x08, 0x03}));
-    CHECK(navigationFocusResponse() == Bytes({0x00, 0x0e, 0x08, 0x02}));
+    CHECK(navigationFocus(true) == Bytes({0x00, 0x0e, 0x08, 0x02}));   // PROJECTED: the phone's guidance
+    CHECK(navigationFocus(false) == Bytes({0x00, 0x0e, 0x08, 0x01}));  // NATIVE: the car's own navigation guides
     CHECK(byeByeResponse() == Bytes({0x00, 0x10}));
 
     // The ping's timestamp comes back as it was written, cut at its last byte or at 16 bytes of answer.
@@ -42,6 +43,13 @@ void messages() {
     Bytes endless({0x00, 0x0b, 0x08});
     endless.insert(endless.end(), 20, 0xff);
     CHECK(pingResponse(endless).size() == 16);
+    // Our own ping: the timestamp alone, as field 1; the phone's answer to it echoes it back.
+    CHECK(pingRequest(150) == Bytes({0x00, 0x0b, 0x08, 0x96, 0x01}));
+    CHECK(pingRequest(0) == Bytes({0x00, 0x0b, 0x08, 0x00}));
+    Bytes ours = pingRequest(1700000000123456ull);  // a clock in microseconds: an 8-byte varint
+    CHECK(ours.size() == 11);
+    ours[1] = 0x0c;
+    CHECK(pingResponse(pingRequest(1700000000123456ull)) == ours);
 
     CHECK(setupResponse() == Bytes({0x80, 0x03, 0x08, 0x02, 0x10, 0x0a, 0x18, 0x00}));
     CHECK(videoFocusIndication(true, false) == Bytes({0x80, 0x08, 0x08, 0x01, 0x10, 0x00}));
@@ -106,10 +114,15 @@ void routes() {
     CHECK(routeOf(2, 0x8002) == Route::kOther && routeOf(0, 0x8002) == Route::kControl);
     CHECK(routeOf(6, 0x8007) == Route::kVideoFocusRequest && routeOf(6, 0x8008) == Route::kVideoFocusNotice);
     CHECK(routeOf(2, 0x8007) == Route::kOther && routeOf(4, 0x8008) == Route::kOther);
+    // Media data and codec configuration on the media sinks of the service discovery only: the main display, the two
+    // other displays of the template, the guidance and media audio.
     CHECK(routeOf(6, 0x0000) == Route::kMedia && routeOf(6, 0x0001) == Route::kMedia);
-    CHECK(routeOf(0, 0x0000) == Route::kMedia && routeOf(0, 0x0001) == Route::kMedia);
-    CHECK(routeOf(10, 0x0000) == Route::kMedia && routeOf(12, 0x0001) == Route::kMedia);
-    CHECK(routeOf(1, 0x0001) == Route::kMedia && routeOf(14, 0x0000) == Route::kMedia);
+    CHECK(routeOf(2, 0x0000) == Route::kMedia && routeOf(4, 0x0001) == Route::kMedia);
+    CHECK(routeOf(8, 0x0000) == Route::kMedia && routeOf(9, 0x0000) == Route::kMedia);
+    CHECK(routeOf(0, 0x0000) == Route::kControl && routeOf(0, 0x0001) == Route::kControl);
+    CHECK(routeOf(10, 0x0000) == Route::kOther && routeOf(12, 0x0001) == Route::kOther);
+    CHECK(routeOf(1, 0x0001) == Route::kOther && routeOf(14, 0x0000) == Route::kOther);
+    CHECK(routeOf(38, 0x0000) == Route::kOther && routeOf(200, 0x0001) == Route::kOther);
     // The rest of the control channel, and anything else.
     CHECK(routeOf(0, 0x0002) == Route::kControl && routeOf(0, 0x000b) == Route::kControl);
     CHECK(routeOf(0, 0x8003) == Route::kControl && routeOf(0, 0x8008) == Route::kControl);

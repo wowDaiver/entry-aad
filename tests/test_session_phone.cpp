@@ -21,14 +21,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
 #include <initializer_list>
 #include <string>
 #include <vector>
 
 #include "aa_session.hpp"
+#include "session_clock.hpp"
 
 namespace {
 
@@ -92,6 +96,12 @@ const uint8_t kSealedCtl = 0x0f;  // whole message, encrypted, control message o
 const uint32_t kKeyHome = 3, kKeyBack = 4, kKeyUp = 19, kRotary = 65536;
 
 const int kWaitMs = 4000;  // per frame; under the head unit's 5 s silence limit, ample under QEMU
+
+long long monotonicMs() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return static_cast<long long>(t.tv_sec) * 1000 + t.tv_nsec / 1000000;
+}
 
 Bytes bytes(std::initializer_list<int> list) {
     Bytes out;
@@ -255,21 +265,10 @@ void onNav(uint16_t id, const uint8_t* body, size_t len, void*) {
     event(format("nav %04x ", id) + (len ? hex(body, len) : std::string("-")));
 }
 
-// The golden was recorded on an M340i of 2019: the model and year come from a vehicle file, as on that car.
-char g_vehicleFile[96];
-void writeVehicleFile() {
-    snprintf(g_vehicleFile, sizeof(g_vehicleFile), "/tmp/entry-session-vehicle-%d", int(getpid()));
-    FILE* f = fopen(g_vehicleFile, "w");
-    if (!f || fputs("model=M340i\nyear=2019\n", f) < 0 || fclose(f) != 0) {
-        fprintf(stderr, "FAIL vehicle file\n");
-        exit(1);
-    }
-}
-
 void watch(aa::AASession& session, bool touch) {
     session.setTouchForwarding(touch);
-    session.setSoftwareVersion("1.3.33");   // the version the golden was recorded with; the service announces its own
-    session.setVehicleFile(g_vehicleFile);  // and the car it was recorded on
+    session.setSoftwareVersion("1.3.33");  // the version the golden was recorded with; the service announces its own
+    session.setCodedModel("M340i");        // and the car it was recorded on, of 2019 (the default year)
     session.setDisconnectCallback(onEnded);
     session.setVideoFrameCallback(onVideo);
     session.setCodecConfigCallback(onCodec);
@@ -328,6 +327,17 @@ public:
         SSL_write(ssl_, &plain[0], static_cast<int>(plain.size()));
         return pending();
     }
+    // The phone closing its TLS: the close_notify alert record.
+    Bytes closeNotify() {
+        SSL_shutdown(ssl_);
+        return pending();
+    }
+    // Server-initiated TLS 1.2 renegotiation: sends a HelloRequest record.
+    Bytes renegotiate() {
+        SSL_renegotiate(ssl_);
+        SSL_do_handshake(ssl_);
+        return pending();
+    }
     bool open(const Bytes& records, Bytes& plain) {
         BIO_write(in_, &records[0], static_cast<int>(records.size()));
         plain.clear();
@@ -375,9 +385,31 @@ public:
         const bool first = (flags & 0x03) == 0x01;
         frame(channel, flags, (flags & 0x08) ? tls_.seal(data) : data, first ? &total : nullptr);
     }
+    // A MIDDLE (0x08) fragment whose TLS record is cut after its 5-byte header, over two frames: the head unit cannot
+    // decrypt the first frame by itself, the second brings the rest of the record, and the stream stays readable.
+    void cutRecord(uint8_t channel, uint8_t flags, const Bytes& data) {
+        log_.push_back(format("ph ch=%u fl=%02x piece ", channel, flags) + hex(data) +
+                       ", its record cut over 2 frames");
+        const Bytes records = tls_.seal(data);
+        frame(channel, flags, Bytes(records.begin(), records.begin() + 5), nullptr);
+        frame(channel, flags, Bytes(records.begin() + 5, records.end()), nullptr);
+    }
     void raw(const char* what, const Bytes& data) {
         log_.push_back(std::string("ph raw ") + what + " " + hex(data));
         writeAll(data);
+    }
+    // A whole encrypted message whose record fails its check: one bit flipped in its last byte (the MAC).
+    void corrupted(uint8_t channel, const Bytes& message) {
+        log_.push_back(format("ph ch=%u fl=%02x ", channel, kSealed) + hex(message) + ", its record corrupted");
+        Bytes records = tls_.seal(message);
+        records[records.size() - 1] ^= 0x01;
+        frame(channel, kSealed, records, nullptr);
+    }
+    // A whole encrypted message whose frame also carries, after its record, the phone's close_notify.
+    void sealedThenClosed(uint8_t channel, const Bytes& message) {
+        log_.push_back(format("ph ch=%u fl=%02x ", channel, kSealed) + hex(message) + ", then close_notify");
+        const Bytes records = tls_.seal(message);
+        frame(channel, kSealed, records + tls_.closeNotify(), nullptr);
     }
     // A ping, then every head unit frame up to its answer: whatever was sent or posted before has been handled.
     void settle() {
@@ -398,17 +430,43 @@ public:
     }
     // Version exchange, then TLS as the server, up to the head unit's AuthComplete.
     void handshake() {
+        if (flights(Bytes())) {
+            uint8_t channel = 0, flags = 0;
+            Bytes message;
+            receive(channel, flags, message);  // AuthComplete
+        }
+    }
+    // Version exchange, then the phone's two TLS flights. `tail` follows the last one in the same message, sent in two
+    // fragments when it no longer fits one frame. False when a flight of the head unit was missing or too short.
+    bool flights(const Bytes& tail) {
         uint8_t channel = 0, flags = 0;
         Bytes message;
         receive(channel, flags, message);  // VersionRequest
         send(0, kPlain, bytes({0x00, 0x02, 0x00, 0x01, 0x00, 0x06, 0x00, 0x00}));
         for (int flight = 0; flight < 2 && !lost_; ++flight) {
             if (receive(channel, flags, message) <= 0 || message.size() < 3) {
-                return;
+                return false;
             }
-            send(0, kPlain, bytes({0x00, 0x03}) + tls_.step(Bytes(message.begin() + 2, message.end())));
+            const Bytes answer = bytes({0x00, 0x03}) + tls_.step(Bytes(message.begin() + 2, message.end())) +
+                                 (flight == 1 ? tail : Bytes());
+            if (answer.size() <= 0xffff) {
+                send(0, kPlain, answer);
+            } else {
+                piece(0, 0x01, Bytes(answer.begin(), answer.begin() + 0xffff), static_cast<uint32_t>(answer.size()));
+                piece(0, 0x02, Bytes(answer.begin() + 0xffff, answer.end()));
+            }
         }
-        receive(channel, flags, message);  // AuthComplete
+        return true;
+    }
+    // Version exchange, then `records` as the phone's answer to the head unit's ClientHello.
+    void answerHello(const Bytes& records) {
+        uint8_t channel = 0, flags = 0;
+        Bytes message;
+        receive(channel, flags, message);  // VersionRequest
+        send(0, kPlain, bytes({0x00, 0x02, 0x00, 0x01, 0x00, 0x06, 0x00, 0x00}));
+        if (receive(channel, flags, message) > 0) {  // ClientHello
+            send(0, kPlain, bytes({0x00, 0x03}) + records);
+        }
     }
     void discover() {
         send(0, kSealed, bytes({0x00, 0x05, 0x22, 0x05}) + text("Phone"));
@@ -428,6 +486,40 @@ public:
         }
     }
     void setQuiet(bool quiet) { quiet_ = quiet; }
+    // The phone says nothing of its own for ms milliseconds of the session's clock, moved 500 ms at a time, and counts
+    // the head unit's encrypted pings, answering each with the same timestamp when asked to: the session takes the
+    // answer in before the clock moves on. Stops early when the head unit closes.
+    int headUnitPings(fake::SessionClock& clock, const aa::AASession& session, int ms, bool answer) {
+        const int kStepMs = 500;
+        int asked = 0;
+        for (int passed = 0; passed < ms && !lost_; passed += kStepMs) {
+            clock.advance(kStepMs);
+            clock.seen(session);
+            bool answered = false;
+            pollfd pfd = {fd_, POLLIN, 0};
+            // What the head unit sent at that time is in the socket; once it ended, the socket closes right after.
+            while (!lost_ && poll(&pfd, 1, session.isActive() ? 0 : kWaitMs) > 0) {
+                uint8_t channel = 0, flags = 0;
+                Bytes message;
+                if (receive(channel, flags, message) <= 0) {
+                    break;
+                }
+                if (channel == 0 && flags == kSealed && message.size() > 2 && message[0] == 0x00 &&
+                    message[1] == 0x0b) {
+                    ++asked;
+                    if (answer) {
+                        send(0, kSealed, bytes({0x00, 0x0c}) + Bytes(message.begin() + 2, message.end()));
+                        answered = true;
+                    }
+                }
+            }
+            if (answered) {
+                clock.seen(session);
+            }
+        }
+        return asked;
+    }
+    bool lost() const { return lost_; }
 
 private:
     void frame(uint8_t channel, uint8_t flags, const Bytes& payload, const uint32_t* total) {
@@ -444,6 +536,11 @@ private:
         while (done < data.size()) {
             const ssize_t n = write(fd_, &data[done], data.size() - done);
             if (n <= 0) {
+                // The head unit already closed the link: the next read says so ("hu <closed>"). Which of the two the
+                // phone meets first is only timing (a slower run, under ASan, writes after the close).
+                if (n < 0 && (errno == EPIPE || errno == ECONNRESET)) {
+                    return;
+                }
                 log_.push_back("ph <write failed>");
                 return;
             }
@@ -502,17 +599,20 @@ private:
     bool lost_;  // the head unit closed or went silent: later steps record nothing more
 };
 
-// One session on a fresh socketpair, the phone end for the test.
+// One session on a fresh socketpair, the phone end for the test; on the test's clock when one is given.
 struct Link {
     aa::AASession session;
     int phoneFd;
-    explicit Link(bool touch = true) : phoneFd(-1) {
+    explicit Link(bool touch = true, fake::SessionClock* clock = nullptr) : phoneFd(-1) {
         int fds[2];
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
             fprintf(stderr, "FAIL socketpair\n");
             exit(1);
         }
         watch(session, touch);
+        if (clock) {
+            clock->attach(session);
+        }
         phoneFd = fds[1];
         if (!session.start(fds[0])) {
             fprintf(stderr, "FAIL session start\n");
@@ -622,7 +722,7 @@ void fullSession(std::vector<std::string>& log) {
     phone.send(2, kSealed, bytes({0x80, 0x07, 0x10, 0x02}));
     phone.settle();
 
-    log.push_back("-- input bindings; the next drain also sends the focus kept from before the video setup");
+    log.push_back("-- input bindings");
     phone.send(3, kSealed, bytes({0x80, 0x02, 0x0a, 0x01, 0x03}));
     phone.send(5, kSealed, bytes({0x80, 0x02}));
     phone.send(7, kSealed, bytes({0x80, 0x02, 0x0a, 0x03, 0x03, 0x04, 0x13}));
@@ -788,6 +888,11 @@ void fullSession(std::vector<std::string>& log) {
     phone.send(0, kSealed, bytes({0x00, 0x0f, 0x08, 0x01}));
     phone.untilClosed();
     ended(link, log);
+    // The service tells a lost session (which closes the phone's Bluetooth link to start again) from this one.
+    if (!s.phoneSaidGoodbye()) {
+        fprintf(stderr, "FAIL the session forgot the phone's ByeBye\n");
+        exit(1);
+    }
 }
 
 // Fragments in odd orders, short messages, a frame that does not decrypt, then the phone leaves.
@@ -836,14 +941,31 @@ void fragmentEdges(std::vector<std::string>& log) {
     phone.send(6, kSealed, bytes({0x05}));
     phone.send(8, kSealed, bytes({0x05}));
     phone.settle();
-    log.push_back("-- a second version response restarts TLS");
-    phone.send(0, kPlain, bytes({0x00, 0x02, 0x00, 0x01, 0x00, 0x06, 0x00, 0x00}));
+    log.push_back("-- channel 38: no media there, and its start indication leaves channel 6's session alone");
+    phone.send(38, kSealed, bytes({0x80, 0x01, 0x08, 0x09}));
+    phone.send(38, kSealed, bytes({0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0x03, 0x97}));
+    phone.send(6, kSealed, bytes({0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0x04, 0x96}));
     phone.settle();
-    log.push_back("-- garbage where an encrypted frame should be");
+    log.push_back("-- a fragment that does not decrypt: the rest of its message skipped, a whole one passes, one ack");
+    phone.piece(6, 0x09, head, static_cast<uint32_t>(video.size()));
+    phone.cutRecord(6, 0x08, counting(6, 0x6c));
+    phone.send(6, kSealed, bytes({0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x98}));
+    phone.piece(6, 0x08, counting(6, 0x72));
+    phone.piece(6, 0x0a, tail);
+    phone.settle();
+    log.push_back("-- a second version response is ignored: TLS goes on");
+    phone.send(0, kPlain, bytes({0x00, 0x02, 0x00, 0x01, 0x00, 0x06, 0x00, 0x00}));
+    phone.send(6, kSealed, bytes({0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0x03, 0x97}));
+    phone.settle();
+    log.push_back("-- garbage where an encrypted frame should be breaks TLS: the session ends");
     phone.raw("sealed garbage", bytes({0x06, 0x0b, 0x00, 0x08, 1, 2, 3, 4, 5, 6, 7, 8}));
     phone.settle();
     phone.leave();
     ended(link, log);
+    if (link.session.phoneSaidGoodbye()) {
+        fprintf(stderr, "FAIL a phone that left without ByeBye counted as a goodbye\n");
+        exit(1);
+    }
 }
 
 // Without TLS: what still works, an overflowing reassembly, a frame cut short.
@@ -962,6 +1084,555 @@ void lifecycle(std::vector<std::string>& log) {
     ended(link, log);
 }
 
+// AudioFocusRequest must decode protobuf field 1 rather than reading message[3]: an earlier field, an absent field 1
+// whose sibling byte happens to be 4, or a multi-byte varint must still produce GAIN or LOSS accordingly.
+std::string audioFocusProtobuf() {
+    std::vector<std::string> log;
+    Link link;
+    Phone phone(link.phoneFd, log);
+    phone.handshake();
+    phone.discover();
+    struct Case {
+        const char* name;
+        Bytes payload;
+        const char* expected;
+    };
+    const Case cases[] = {
+        {"field 2 before RELEASE", bytes({0x00, 0x12, 0x10, 0x00, 0x08, 0x04}), "hu ch=0 fl=0b 0013 0803"},
+        {"field 2=4 before GAIN", bytes({0x00, 0x12, 0x10, 0x04, 0x08, 0x01}), "hu ch=0 fl=0b 0013 0801"},
+        {"only field 2=4", bytes({0x00, 0x12, 0x10, 0x04}), "hu ch=0 fl=0b 0013 0801"},
+        {"multi-byte varint RELEASE", bytes({0x00, 0x12, 0x08, 0x84, 0x00}), "hu ch=0 fl=0b 0013 0803"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        log.clear();
+        phone.send(0, kSealed, cases[i].payload);
+        phone.settle();
+        bool matched = false;
+        for (size_t k = 0; k < log.size(); ++k) {
+            if (log[k] == cases[i].expected) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            std::string got = log.empty() ? std::string("<none>") : log[0];
+            for (size_t k = 0; k < log.size(); ++k) {
+                if (log[k].find("0013 ") != std::string::npos) {
+                    got = log[k];
+                    break;
+                }
+            }
+            phone.leave();
+            waitEnded(link.session);
+            return format("%s: got '%s', want '%s'", cases[i].name, got.c_str(), cases[i].expected);
+        }
+    }
+    phone.leave();
+    if (!waitEnded(link.session)) {
+        return "session did not end cleanly";
+    }
+    return std::string();
+}
+
+// A phone that stops speaking by itself (iDrive has the screen, no music) keeps its session as long as it answers the
+// head unit's pings; one that answers nothing loses it within the 5 s silence limit, pings or not. Run on the session's
+// clock, which the test moves, so it is checked here and kept out of the golden. An empty verdict: passed.
+std::string quietPhone() {
+    std::vector<std::string> log;
+    fake::SessionClock clock;
+    Link link(true, &clock);
+    Phone phone(link.phoneFd, log);
+    phone.handshake();
+    phone.discover();
+    // Without pings, the session would end after 5 s.
+    const int answered = phone.headUnitPings(clock, link.session, 8000, true);
+    if (!link.session.isActive() || phone.lost() || answered < 3) {
+        return format("answering phone: session active=%d, %d pings in 8 s", link.session.isActive() ? 1 : 0, answered);
+    }
+    const long long since = static_cast<long long>(clock.nowMs());
+    const int ignored = phone.headUnitPings(clock, link.session, 9000, false);
+    const long long lasted = static_cast<long long>(clock.nowMs()) - since;
+    // The last answer came up to 2 s before; the clock moves 500 ms at a time.
+    if (!phone.lost() || !waitEnded(link.session) || ignored < 2 || lasted < 2500 || lasted > 7500) {
+        return format("silent phone: closed=%d, %d pings, ended after %lld ms", phone.lost() ? 1 : 0, ignored, lasted);
+    }
+    return std::string();
+}
+
+// Encrypted frames that never give a whole record: the first one announces an application record of 16 KB, the next
+// ones bring a few bytes of it each. TLS waits for the rest, it does not fail.
+void unreadable(Phone& phone, bool first) {
+    phone.raw("unreadable", first ? bytes({0x00, kSealed, 0x00, 0x05, 0x17, 0x03, 0x03, 0x40, 0x00})
+                                  : bytes({0x00, kSealed, 0x00, 0x04, 0x01, 0x02, 0x03, 0x04}));
+}
+
+// A record that never completes: 15 frames in a row that give nothing are survived, the 16th ends the session.
+std::string brokenStream() {
+    std::vector<std::string> log;
+    Link link;
+    Phone phone(link.phoneFd, log);
+    phone.handshake();
+    phone.discover();
+    for (int i = 0; i < 15; ++i) {
+        unreadable(phone, i == 0);
+    }
+    phone.settle();  // a plain ping, still answered
+    if (!link.session.isActive() || phone.lost()) {
+        return "15 unreadable frames ended the session";
+    }
+    unreadable(phone, false);
+    if (!waitEnded(link.session)) {
+        return "the 16th unreadable frame in a row did not end the session";
+    }
+    return std::string();
+}
+
+// A record that fails its check is fatal to TLS: no later record decrypts, the good ones neither. The session ends at
+// that frame, and sends nothing more: the dropped video was acked with whatever OpenSSL left behind, its alert.
+std::string corruptedRecord() {
+    std::vector<std::string> log;
+    Link link;
+    Phone phone(link.phoneFd, log);
+    phone.handshake();
+    phone.discover();
+    log.clear();
+    phone.corrupted(6, bytes({0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0x2a, 0x60, 0x61}));
+    if (!waitEnded(link.session)) {
+        return "a corrupted record did not end the session";
+    }
+    phone.untilClosed();
+    for (size_t i = 0; i < log.size(); ++i) {
+        if (log[i].compare(0, 3, "hu ") == 0 && log[i] != "hu <closed>") {
+            return "the head unit still sent \"" + log[i] + "\" after a corrupted record";
+        }
+    }
+    return std::string();
+}
+
+size_t linesStarting(const std::vector<std::string>& log, const std::string& head) {
+    size_t count = 0;
+    for (size_t i = 0; i < log.size(); ++i) {
+        count += log[i].compare(0, head.size(), head) == 0 ? 1 : 0;
+    }
+    return count;
+}
+
+// A phone's handshake answer that OpenSSL cannot take ends the session at once, rather than when the phone goes
+// silent; a handshake message once TLS is established is ignored, and TLS stays whole; a last flight followed by more
+// than 64 KiB is no handshake. An empty verdict: passed.
+std::string handshakeFailures() {
+    struct Refusal {
+        const char* name;
+        Bytes records;
+    };
+    const Refusal refusals[] = {
+        {"garbage for a handshake", bytes({1, 2, 3, 4, 5, 6, 7, 8})},
+        {"the phone's fatal alert", bytes({0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28})},  // handshake_failure
+    };
+    for (size_t i = 0; i < sizeof(refusals) / sizeof(refusals[0]); ++i) {
+        std::vector<std::string> log;
+        Link link;
+        Phone phone(link.phoneFd, log);
+        phone.answerHello(refusals[i].records);
+        phone.settle();  // a plain ping: answered only by a session still running
+        if (linesStarting(log, "hu ch=0 fl=03 000c") != 0 || !waitEnded(link.session)) {
+            return format("%s: the session carried on (ping answered=%u, active=%d)", refusals[i].name,
+                          static_cast<unsigned>(linesStarting(log, "hu ch=0 fl=03 000c")),
+                          link.session.isActive() ? 1 : 0);
+        }
+    }
+    {
+        std::vector<std::string> log;
+        Link link;
+        Phone phone(link.phoneFd, log);
+        phone.handshake();
+        phone.send(0, kPlain, bytes({0x00, 0x03, 0x16, 0x03, 0x03, 0x00, 0x05, 1, 2, 3, 4, 5}));
+        phone.discover();  // encrypted: answered only while TLS is whole
+        const size_t authCompletes = linesStarting(log, "hu ch=0 fl=03 0004");
+        const size_t discoveries = linesStarting(log, "hu ch=0 fl=0b 0006");
+        phone.leave();
+        if (authCompletes != 1 || discoveries != 1 || !waitEnded(link.session)) {
+            return format("handshake after TLS: %u AuthComplete, %u discovery answers", unsigned(authCompletes),
+                          unsigned(discoveries));
+        }
+    }
+    {
+        // Nothing more comes from the phone: the session's silence limit ends it, on its clock, which the test moves.
+        std::vector<std::string> log;
+        fake::SessionClock clock;
+        Link link(true, &clock);
+        Phone phone(link.phoneFd, log);
+        phone.flights(Bytes(70 * 1024, 0));
+        phone.headUnitPings(clock, link.session, 9000, false);  // what the head unit sends, until it closes
+        if (linesStarting(log, "hu ch=0 fl=03 0004") != 0 || !waitEnded(link.session)) {
+            return format("70 KiB after the last flight: AuthComplete sent=%u, active=%d",
+                          static_cast<unsigned>(linesStarting(log, "hu ch=0 fl=03 0004")),
+                          link.session.isActive() ? 1 : 0);
+        }
+    }
+    return std::string();
+}
+
+// A frame whose first record decrypts and whose next one ends TLS (the phone's close_notify): TLS is broken all the
+// same, so the session ends at that frame, and the message before is not answered (here an encrypted ping, whose
+// answer would go in clear).
+std::string closedAfterMessage() {
+    std::vector<std::string> log;
+    Link link;
+    Phone phone(link.phoneFd, log);
+    phone.handshake();
+    phone.discover();
+    log.clear();
+    phone.sealedThenClosed(0, bytes({0x00, 0x0b, 0x08, 0x81, 0x7f}));
+    if (!waitEnded(link.session)) {
+        return "TLS closed by the phone after a message did not end the session";
+    }
+    phone.untilClosed();
+    for (size_t i = 0; i < log.size(); ++i) {
+        if (log[i].compare(0, 3, "hu ") == 0 && log[i] != "hu <closed>") {
+            return "the head unit still sent \"" + log[i] + "\" after TLS was closed";
+        }
+    }
+    return std::string();
+}
+
+// A peer that keeps the head unit's only connection busy with an empty frame every second, never doing TLS, loses it
+// 10 s after it connected; the silence limit alone would never end it. Here on a session object that ran a whole
+// handshake with a phone before, as the service's one session does from phone to phone: that phone's TLS must not
+// count for this connection. Run on the session's clock, which the test moves, kept out of the golden. An empty
+// verdict: passed.
+std::string tlsDeadline() {
+    int first[2], second[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, first) != 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, second) != 0) {
+        return "socketpair";
+    }
+    aa::AASession session;
+    watch(session, true);
+    fake::SessionClock clock;
+    clock.attach(session);
+    std::string verdict;
+    if (!session.start(first[0])) {
+        verdict = "first session start";
+    } else {
+        std::vector<std::string> log;
+        Phone phone(first[1], log);
+        phone.handshake();
+        phone.settle();
+        if (phone.lost() || std::find(log.begin(), log.end(), "hu ch=0 fl=03 0004 0800") == log.end()) {
+            verdict = "the first phone did not get through TLS";
+        }
+    }
+    long long lasted = -1;
+    if (verdict.empty() && !session.start(second[0])) {
+        verdict = "second session start";
+    } else if (verdict.empty()) {
+        const uint8_t empty[] = {0x00, 0x03, 0x00, 0x00};  // a whole frame of no bytes on the control channel
+        clock.seen(session);                               // the connection came at this time
+        const long long since = static_cast<long long>(clock.nowMs());
+        while (session.isActive() && static_cast<long long>(clock.nowMs()) - since < 14000) {
+            if (write(second[1], empty, sizeof(empty)) != static_cast<ssize_t>(sizeof(empty))) {
+                break;
+            }
+            clock.advance(1000);
+            clock.seen(session);
+        }
+        lasted = static_cast<long long>(clock.nowMs()) - since;
+        if (session.isActive() || lasted < 9500 || lasted > 12500) {
+            verdict = format("a peer without TLS kept the connection for %lld ms (active=%d), want about 10 s", lasted,
+                             session.isActive() ? 1 : 0);
+        }
+    }
+    session.stop();
+    close(first[1]);
+    close(second[1]);
+    takeEvents();
+    return verdict;
+}
+
+// The head unit's TLS client on its own: its ClientHello offers no compression (null only, whatever the libssl
+// finds), and one call of open() never gives more than a whole message may hold: 9 MiB of records in one go break TLS
+// instead. An empty verdict: passed.
+std::string tlsBounds() {
+    aa::TlsClient car;
+    PhoneTls phone;
+    std::vector<uint8_t> hello, answer;
+    if (!car.start() || !car.hello(hello)) {
+        return "no ClientHello";
+    }
+    // Record header 5, handshake header 4, version 2, random 32, then the session id, the cipher suites and the
+    // compression methods, each after its length.
+    size_t at = 5 + 4 + 2 + 32;
+    at += at < hello.size() ? 1 + hello[at] : 0;
+    at += at + 1 < hello.size() ? 2 + ((hello[at] << 8) | hello[at + 1]) : 0;
+    if (at + 1 >= hello.size() || hello[at] != 1 || hello[at + 1] != 0) {
+        return format("the ClientHello offers %d compression method(s), the first %d",
+                      at < hello.size() ? hello[at] : -1, at + 1 < hello.size() ? hello[at + 1] : -1);
+    }
+    Bytes flight = phone.step(Bytes(hello.begin(), hello.end()));
+    car.handshake(&flight[0], flight.size(), answer);
+    flight = phone.step(Bytes(answer.begin(), answer.end()));
+    car.handshake(&flight[0], flight.size(), answer);
+    if (!car.established()) {
+        return "no TLS between the two";
+    }
+    const Bytes small = phone.seal(bytes({0x00, 0x0b, 0x08, 0x01}));
+    std::vector<uint8_t> plain;
+    if (!car.open(&small[0], small.size(), plain) || plain.size() != 4) {
+        return "a small record did not open";
+    }
+    const Bytes records = phone.seal(Bytes(9 * 1024 * 1024, 0x42));
+    const bool opened = car.open(&records[0], records.size(), plain);
+    if (opened || !car.broken() || !plain.empty()) {
+        return format("9 MiB from one call: opened=%d broken=%d, %u bytes out", opened ? 1 : 0, car.broken() ? 1 : 0,
+                      static_cast<unsigned>(plain.size()));
+    }
+    // Server-initiated renegotiation (HelloRequest) must break TLS instead of queuing ClientHello into toPhone_.
+    aa::TlsClient car2;
+    PhoneTls phone2;
+    if (!car2.start() || !car2.hello(hello)) {
+        return "renegotiation: no ClientHello";
+    }
+    flight = phone2.step(Bytes(hello.begin(), hello.end()));
+    car2.handshake(&flight[0], flight.size(), answer);
+    flight = phone2.step(Bytes(answer.begin(), answer.end()));
+    car2.handshake(&flight[0], flight.size(), answer);
+    if (!car2.established()) {
+        return "renegotiation: no TLS";
+    }
+    const Bytes helloReq = phone2.renegotiate();
+    if (helloReq.empty()) {
+        return "renegotiation: phone produced no HelloRequest";
+    }
+    const bool renegOpened = car2.open(&helloReq[0], helloReq.size(), plain);
+    if (renegOpened || !car2.broken()) {
+        return format("renegotiation accepted: opened=%d broken=%d", renegOpened ? 1 : 0, car2.broken() ? 1 : 0);
+    }
+    return std::string();
+}
+
+// A phone whose Wi-Fi stalls takes nothing in while it still speaks: the head unit's send gives up partway through a
+// frame, and whatever followed would be garbage to the phone. The session must end there, as lost and not as a
+// goodbye. The head unit gives a stuck send 5 s (set by start()); to stay fast, the test shortens that on the head
+// unit's end of its own socketpair when the phone stops reading, and shrinks that end's send buffer so that a few
+// microphone chunks fill it.
+std::string stalledSend() {
+    const int kSendBuffer = 4096;            // the kernel doubles it: about two 4 KiB pieces fit
+    const timeval kSendLimit = {0, 300000};  // instead of the head unit's 5 s
+    const long long kEndWithinMs = 3000;     // a session that carries on is still there after this
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
+        return "socketpair";
+    }
+    aa::AASession session;
+    watch(session, true);
+    if (!session.start(fds[0])) {
+        close(fds[1]);
+        return "session start";
+    }
+    std::vector<std::string> log;
+    Phone phone(fds[1], log);
+    phone.handshake();
+    phone.discover();
+    phone.send(14, kSealed, bytes({0x80, 0x05, 0x08, 0x01}));  // the phone opens the car microphone
+    phone.settle();
+    takeEvents();
+    std::string verdict;
+    if (!session.isActive() || phone.lost()) {
+        verdict = "the session did not get as far as the microphone";
+    } else {
+        // From here the phone reads nothing, but it keeps sending microphone acks: silence cannot end the session.
+        // The head unit's end is still open: the session is active.
+        setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &kSendBuffer, sizeof(kSendBuffer));
+        setsockopt(fds[0], SOL_SOCKET, SO_SNDTIMEO, &kSendLimit, sizeof(kSendLimit));
+        const Bytes chunk(8192, 0x5a);
+        for (int i = 0; i < 8; ++i) {
+            session.postMicData(&chunk[0], chunk.size());
+        }
+        const long long since = monotonicMs();
+        while (session.isActive() && monotonicMs() - since < kEndWithinMs) {
+            phone.send(14, kSealed, bytes({0x80, 0x04, 0x08, 0x00, 0x10, 0x01}));
+            usleep(100000);
+        }
+        // The session thread clears its running flag before it calls the ended callback: joined first, so that the
+        // callback has run (on a slow machine the flag can be read in between).
+        const bool active = session.isActive();
+        session.stop();
+        const std::vector<std::string> events = takeEvents();
+        bool endedCallback = false;
+        for (size_t i = 0; i < events.size(); ++i) {
+            endedCallback = endedCallback || events[i] == "ended";
+        }
+        if (active) {
+            verdict = format("still running %lld ms after its send to the phone stalled", kEndWithinMs);
+        } else if (!endedCallback || session.phoneSaidGoodbye()) {
+            verdict = format("ended without its callback (%d) or as a goodbye (%d)", endedCallback ? 1 : 0,
+                             session.phoneSaidGoodbye() ? 1 : 0);
+        }
+    }
+    session.stop();
+    close(fds[1]);
+    takeEvents();
+    return verdict;
+}
+
+// The video focus indications the head unit sent, in order: "1" FOCUSED, "2" UNFOCUSED, each followed by 'u' when
+// unrequested.
+std::string focusTrail(const std::vector<std::string>& log, size_t from) {
+    std::string trail;
+    for (size_t i = from; i < log.size(); ++i) {
+        const size_t at = log[i].find("hu ch=6 fl=0b 8008 08");
+        if (at != std::string::npos && log[i].size() >= at + 27) {
+            trail += log[i][at + 22];
+            trail += log[i].compare(at + 23, 4, "1001") == 0 ? "u" : "";
+        }
+    }
+    return trail;
+}
+
+// A frame the decoder lost: no request during the video's first 5 s, then the focus off and on, once in 10 s. On the
+// session's clock, which the test moves.
+std::string keyframeAfterLoss() {
+    std::vector<std::string> log;
+    fake::SessionClock clock;
+    Link link(true, &clock);
+    Phone phone(link.phoneFd, log);
+    phone.handshake();
+    phone.discover();
+    phone.send(6, kSealedCtl, bytes({0x00, 0x07, 0x08, 0x00, 0x10, 0x06}));
+    phone.send(6, kSealed, bytes({0x80, 0x00, 0x08, 0x03}));  // video setup: FOCUSED at once
+    phone.settle();
+    size_t from = log.size();
+    link.session.postKeyframeRequest();
+    phone.settle();
+    if (!focusTrail(log, from).empty()) {
+        return "a keyframe was asked during the video's first seconds: " + focusTrail(log, from);
+    }
+    for (int i = 0; i < 13; ++i) {  // 5.2 s go by, the phone speaking: its pings keep the session
+        clock.advance(400);
+        phone.settle();
+    }
+    from = log.size();
+    link.session.postKeyframeRequest();
+    phone.settle();
+    if (focusTrail(log, from) != "2u1u") {
+        return "after 5 s, focus trail '" + focusTrail(log, from) + "' instead of off then on";
+    }
+    from = log.size();
+    link.session.postKeyframeRequest();
+    phone.settle();
+    if (!focusTrail(log, from).empty() || !link.session.isActive()) {
+        return "a second request within 10 s was not held back";
+    }
+    return std::string();
+}
+
+// Once TLS is up, a message in clear other than a ping is still handled, and the session's log names it once per
+// channel and id, then counts them at the end; pings in clear are not logged. Read from the session's own output,
+// caught in a file for the time of the session. An empty verdict: passed.
+std::string plainAfterTls() {
+    char path[] = "/tmp/entry-session-plain-XXXXXX";
+    const int file = mkstemp(path);
+    if (file < 0) {
+        return "mkstemp";
+    }
+    fflush(stdout);
+    const int saved = dup(1);
+    dup2(file, 1);
+    std::vector<std::string> log;
+    {
+        Link link;
+        Phone phone(link.phoneFd, log);
+        phone.handshake();
+        phone.discover();
+        phone.settle();
+        phone.send(0, kPlain, bytes({0x00, 0x12, 0x08, 0x01}));  // audio focus request
+        phone.send(0, kPlain, bytes({0x00, 0x12, 0x08, 0x01}));
+        phone.send(6, kPlain, bytes({0x80, 0x00, 0x08, 0x03}));  // video setup
+        phone.settle();
+        phone.leave();
+        waitEnded(link.session);
+    }
+    fflush(stdout);
+    dup2(saved, 1);
+    close(saved);
+    std::string text;
+    char buf[4096];
+    ssize_t n;
+    lseek(file, 0, SEEK_SET);
+    while ((n = read(file, buf, sizeof(buf))) > 0) {
+        text.append(buf, static_cast<size_t>(n));
+    }
+    close(file);
+    unlink(path);
+    size_t named = 0;
+    for (size_t at = text.find("came in clear after TLS: handled"); at != std::string::npos;
+         at = text.find("came in clear after TLS: handled", at + 1)) {
+        ++named;
+    }
+    const size_t answers = std::count(log.begin(), log.end(), std::string("hu ch=0 fl=0b 0013 0801"));
+    const bool setup = std::find(log.begin(), log.end(), "hu ch=6 fl=0b 8003 0802100a1800") != log.end();
+    if (named != 2 || text.find("channel 0 message 0x0012 (4 bytes) came in clear after TLS") == std::string::npos ||
+        text.find("channel 6 message 0x8000 (4 bytes) came in clear after TLS") == std::string::npos ||
+        text.find("3 message(s) other than pings came in clear after TLS") == std::string::npos) {
+        return format("%u kinds named in the log, want the audio focus request and the video setup, then 3 counted",
+                      static_cast<unsigned>(named));
+    }
+    if (answers != 2 || !setup) {
+        return format("messages in clear no longer handled: %u audio focus answers, video setup answered=%d",
+                      static_cast<unsigned>(answers), setup ? 1 : 0);
+    }
+    return std::string();
+}
+
+void giveUpOnVideo(uint32_t, const uint8_t*, size_t, uint64_t, void* user) {
+    static_cast<aa::AASession*>(user)->giveUp();
+}
+
+// The car gives the session up from its video callback (a stalled decoder): the session closes the phone's
+// connection at once, long before its silence limit would, and ends as when the phone is gone, its ended callback
+// included, not as a goodbye.
+std::string carGivesUp() {
+    aa::AASession session;
+    watch(session, true);
+    session.setVideoFrameCallback(giveUpOnVideo, &session);
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
+        return "socketpair";
+    }
+    if (!session.start(fds[0])) {
+        close(fds[1]);
+        return "session start";
+    }
+    std::vector<std::string> log;
+    Phone phone(fds[1], log);
+    phone.handshake();
+    phone.discover();
+    phone.send(6, kSealed, bytes({0x80, 0x00}));
+    phone.send(6, kSealed, bytes({0x80, 0x01, 0x08, 0x03}));
+    phone.settle();
+    takeEvents();
+    const bool before = session.isActive();
+    const long long since = monotonicMs();
+    phone.send(6, kSealed, bytes({0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x65}));
+    phone.untilClosed();
+    const long long closedAfter = monotonicMs() - since;
+    const bool ended = waitEnded(session);
+    const bool goodbye = session.phoneSaidGoodbye();
+    session.stop();  // joins the thread: its ended callback has run
+    close(fds[1]);
+    const std::vector<std::string> events = takeEvents();
+    const bool endedCallback = std::find(events.begin(), events.end(), "ended") != events.end();
+    // Under the 2 s after which a silent phone gets pings, and far under the 5 s that would end the session anyway.
+    if (!before || !ended || log.empty() || log.back() != "hu <closed>" || closedAfter >= 1500) {
+        return format("active before=%d, ended=%d, connection closed=%d after %lld ms", before ? 1 : 0, ended ? 1 : 0,
+                      !log.empty() && log.back() == "hu <closed>" ? 1 : 0, closedAfter);
+    }
+    if (!endedCallback || goodbye) {
+        return format("ended callback=%d, counted as a goodbye=%d", endedCallback ? 1 : 0, goodbye ? 1 : 0);
+    }
+    return std::string();
+}
+
 struct Scenario {
     const char* name;
     void (*run)(std::vector<std::string>&);
@@ -972,6 +1643,1058 @@ const Scenario kScenarios[] = {{"full session", fullSession},
                                {"plain edges", plainEdges},
                                {"cut headers", cutHeaders},
                                {"lifecycle", lifecycle}};
+
+struct StreamFrames {
+    size_t received = 0;
+    bool valid = true;
+};
+
+void checkStreamFrame(uint32_t, const uint8_t* data, size_t len, uint64_t pts, void* user) {
+    auto& frames = *static_cast<StreamFrames*>(user);
+    frames.valid = frames.valid && len == pts && len != 0 && data[0] == 0x65 && data[len - 1] == 0x65;
+    ++frames.received;
+}
+
+void streamFrame(Phone& phone, size_t size, bool fragmented, const Bytes& chunk) {
+    const Bytes header =
+        bytes({0, 0, 0, 0, 0, 0, static_cast<int>((size >> 24) & 0xff), static_cast<int>((size >> 16) & 0xff),
+               static_cast<int>((size >> 8) & 0xff), static_cast<int>(size & 0xff)});
+    if (!fragmented) {
+        phone.send(6, kSealed, header + chunk);
+        return;
+    }
+    phone.piece(6, 0x09, header + chunk, static_cast<uint32_t>(header.size() + size));
+    for (size_t left = size - chunk.size(); left > chunk.size(); left -= chunk.size()) {
+        phone.piece(6, 0x08, chunk);
+    }
+    phone.piece(6, 0x0a, chunk);
+}
+
+bool streamVideo(long count) {
+    StreamFrames frames;
+    aa::AASession session;
+    watch(session, true);
+    session.setVideoFrameCallback(checkStreamFrame, &frames);
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
+        perror("oversized video socketpair");
+        return false;
+    }
+    if (!session.start(fds[0])) {
+        close(fds[1]);
+        return false;
+    }
+    std::vector<std::string> log;
+    Phone phone(fds[1], log);
+    phone.handshake();
+    phone.discover();
+    phone.send(6, kSealed, bytes({0x80, 0x00}));
+    phone.send(6, kSealed, bytes({0x80, 0x01, 0x08, 0x03}));
+    phone.settle();
+    phone.setQuiet(true);
+    const Bytes chunk(8192, 0x65);
+    for (long i = 0; i < count && !phone.lost(); ++i) {
+        const bool fragmented = i % 4 == 0;
+        const size_t size = fragmented ? 129 * chunk.size() : chunk.size();
+        streamFrame(phone, size, fragmented, chunk);
+        if (i == 0) {
+            phone.piece(6, 0x09, chunk, 3 * chunk.size());
+            phone.piece(6, 0x0a, chunk);  // Too short: the announced size is larger than these two TLS records.
+        }
+        phone.settle();
+        log.clear();
+    }
+    const bool exchanged = !phone.lost();
+    phone.leave();
+    const bool ended = waitEnded(session);
+    session.stop();
+    close(fds[1]);
+    takeEvents();
+    return exchanged && !log.empty() && log.back() == "hu <closed>" && ended && frames.valid &&
+           frames.received == static_cast<size_t>(count);
+}
+
+// A video focus posted before the phone sets up channel 6 must be flushed right after video setup without waiting for
+// an unrelated car input to wake the inbox, and must not linger to overwrite a later focus state.
+std::string deferredFocusOnSetup() {
+    {
+        std::vector<std::string> log;
+        Link link;
+        Phone phone(link.phoneFd, log);
+        phone.handshake();
+        phone.discover();
+        link.session.postVideoFocus(false);
+        phone.settle();
+        log.clear();
+        phone.send(6, kSealed, bytes({0x80, 0x00, 0x08, 0x03}));
+        phone.settle();
+        const std::string trail = focusTrail(log, 0);
+        phone.leave();
+        if (!waitEnded(link.session)) {
+            return "deferred UNFOCUSED: session did not end cleanly";
+        }
+        if (trail != "12u") {
+            return format("deferred UNFOCUSED: focus trail='%s', want '12u'", trail.c_str());
+        }
+    }
+    {
+        std::vector<std::string> log;
+        Link link;
+        Phone phone(link.phoneFd, log);
+        phone.handshake();
+        phone.discover();
+        link.session.postVideoFocus(false);
+        link.session.postVideoFocus(true);
+        phone.settle();
+        log.clear();
+        phone.send(6, kSealed, bytes({0x80, 0x00, 0x08, 0x03}));
+        phone.settle();
+        const std::string setupTrail = focusTrail(log, 0);
+        // Bind input and send a key afterwards: no stale focus may surface on the next inbox drain.
+        phone.send(7, kSealed, bytes({0x80, 0x02, 0x0a, 0x01, 0x03}));
+        phone.settle();
+        log.clear();
+        link.session.postKeyEvent(kKeyHome, true);
+        phone.settle();
+        const std::string laterTrail = focusTrail(log, 0);
+        phone.leave();
+        if (!waitEnded(link.session)) {
+            return "deferred FOCUSED: session did not end cleanly";
+        }
+        if (setupTrail != "1" || !laterTrail.empty()) {
+            return format("deferred FOCUSED: setup='%s' later='%s', want '1' and ''", setupTrail.c_str(),
+                          laterTrail.c_str());
+        }
+    }
+    return std::string();
+}
+
+// Sound through Android Auto (platform/car_audio.cpp): the car's answer at the discovery decides what the phone is
+// told. With its yes, channel 9 is declared and the prompts stay GUIDANCE; the two streams reach the callback (START
+// with the configuration the phone took, the PCM without its timestamp, STOP), and a loss posted by the car reaches the
+// phone as an unsolicited AudioFocusNotification LOSS. With its no, or without the box (no query): the description of
+// before, nothing reaches the callback, a posted loss sends nothing. Kept out of the golden. An empty verdict: passed.
+bool g_carTakesSound;
+bool carTakesSound(void*) {
+    return g_carTakesSound;
+}
+void onSound(uint8_t channel, aa::AudioEvent ev, uint32_t config, const uint8_t* pcm, size_t len, void*) {
+    const char* what = ev == aa::AudioEvent::kStart ? "start" : ev == aa::AudioEvent::kStop ? "stop" : "data";
+    event(format("sound ch=%u %s config=%u ", channel, what, config) + (len ? hex(pcm, len) : std::string("-")));
+}
+
+// The channels a description declares, the audio type of each one's media sink (0 without one), the key codes of the
+// input channel (7) and the rates the music's sink (9) offers, in order, when asked.
+bool declared(const std::string& line, std::vector<unsigned>& channels, std::vector<unsigned>& audioTypes,
+              std::vector<unsigned>* inputKeys = nullptr, std::vector<unsigned>* mediaRates = nullptr) {
+    const size_t at = line.find(" 0006 ");
+    if (line.compare(0, 14, "hu ch=0 fl=0b ") != 0 || at == std::string::npos) {
+        return false;
+    }
+    Bytes b;
+    for (size_t i = at + 6; i + 1 < line.size(); i += 2) {
+        b.push_back(static_cast<uint8_t>(strtoul(line.substr(i, 2).c_str(), nullptr, 16)));
+    }
+    // Varint and length-delimited fields only, as Google's template holds.
+    struct Reader {
+        const Bytes& b;
+        size_t i, end;
+        bool varint(uint64_t& v) {
+            v = 0;
+            for (int shift = 0; i < end && shift < 64; shift += 7) {
+                const uint8_t c = b[i++];
+                v |= static_cast<uint64_t>(c & 0x7f) << shift;
+                if (!(c & 0x80)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        // The next field: its number, and its value or its bytes [from, to).
+        bool next(unsigned& number, uint64_t& value, size_t& from, size_t& to) {
+            uint64_t key = 0;
+            if (i >= end || !varint(key) || ((key & 7) != 0 && (key & 7) != 2)) {
+                return false;
+            }
+            number = static_cast<unsigned>(key >> 3);
+            if ((key & 7) == 0) {
+                return varint(value);
+            }
+            uint64_t len = 0;
+            if (!varint(len) || len > end - i) {
+                return false;
+            }
+            from = i;
+            to = i + static_cast<size_t>(len);
+            i = to;
+            return true;
+        }
+    };
+    channels.clear();
+    audioTypes.clear();
+    if (mediaRates) {
+        mediaRates->clear();
+    }
+    Reader top = {b, 0, b.size()};
+    unsigned number = 0;
+    uint64_t value = 0;
+    size_t from = 0, to = 0;
+    while (top.next(number, value, from, to)) {
+        if (number != 1) {
+            continue;
+        }
+        Reader service = {b, from, to};
+        unsigned id = 0, type = 0;
+        std::vector<unsigned> keys;
+        while (service.next(number, value, from, to)) {
+            if (number == 1) {
+                id = static_cast<unsigned>(value);
+            } else if (number == 3) {
+                Reader sink = {b, from, to};
+                size_t configFrom = 0, configTo = 0;
+                while (sink.next(number, value, configFrom, configTo)) {
+                    type = number == 2 ? static_cast<unsigned>(value) : type;
+                    if (number == 3 && mediaRates && id == 9) {  // an audio configuration: its rate, field 1
+                        Reader config = {b, configFrom, configTo};
+                        uint64_t rate = 0;
+                        size_t unused = 0;
+                        while (config.next(number, rate, unused, unused) && number != 1) {
+                        }
+                        mediaRates->push_back(number == 1 ? static_cast<unsigned>(rate) : 0);
+                    }
+                }
+            } else if (number == 4) {  // an input source: its key codes, field 1, packed
+                Reader source = {b, from, to};
+                size_t keyFrom = 0, keyTo = 0;
+                while (source.next(number, value, keyFrom, keyTo)) {
+                    if (number != 1) {
+                        continue;
+                    }
+                    Reader packed = {b, keyFrom, keyTo};
+                    uint64_t key = 0;
+                    while (packed.i < packed.end && packed.varint(key)) {
+                        keys.push_back(static_cast<unsigned>(key));
+                    }
+                }
+            }
+        }
+        if (inputKeys && id == 7) {
+            *inputKeys = keys;
+        }
+        channels.push_back(id);
+        audioTypes.push_back(type);
+    }
+    return !channels.empty();
+}
+
+unsigned audioTypeOf(const std::vector<unsigned>& channels, const std::vector<unsigned>& types, unsigned channel) {
+    for (size_t i = 0; i < channels.size(); ++i) {
+        if (channels[i] == channel) {
+            return types[i];
+        }
+    }
+    return ~0u;  // not declared
+}
+
+std::string phoneSound() {
+    std::string description[3];  // without the box, the car's no, its yes
+    std::vector<std::string> sounds[3];
+    bool lossSent[3] = {false, false, false};
+    for (int run = 0; run < 3; ++run) {
+        g_carTakesSound = run == 2;
+        std::vector<std::string> log;
+        Link link;
+        if (run > 0) {
+            link.session.setAudioPath(carTakesSound, onSound, nullptr);
+        }
+        Phone phone(link.phoneFd, log);
+        phone.handshake();
+        phone.discover();
+        for (size_t i = 0; i < log.size(); ++i) {
+            description[run] = log[i].find(" 0006 ") != std::string::npos ? log[i] : description[run];
+        }
+        takeEvents();
+        phone.send(8, kSealedCtl, bytes({0x00, 0x07, 0x08, 0x00, 0x10, 0x08}));
+        phone.send(9, kSealedCtl, bytes({0x00, 0x07, 0x08, 0x00, 0x10, 0x09}));
+        phone.send(8, kSealed, bytes({0x80, 0x00, 0x08, 0x01}));
+        phone.send(9, kSealed, bytes({0x80, 0x00, 0x08, 0x03}));
+        phone.send(8, kSealed, bytes({0x80, 0x01, 0x08, 0x07, 0x10, 0x01}));  // a prompt at configuration 1
+        phone.send(8, kSealed, bytes({0x00, 0x00, 0, 0, 0, 0, 0, 0, 0x30, 0x39, 0x11, 0x22, 0x33, 0x44}));
+        phone.send(8, kSealed, bytes({0x80, 0x02}));
+        phone.send(9, kSealed, bytes({0x80, 0x01, 0x08, 0x08}));  // the music, no configuration given
+        phone.send(9, kSealed, bytes({0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 1}) + counting(8, 0));
+        phone.send(9, kSealed, bytes({0x80, 0x02}));
+        phone.settle();
+        const std::vector<std::string> events = takeEvents();
+        for (size_t i = 0; i < events.size(); ++i) {
+            if (events[i].compare(0, 6, "sound ") == 0) {
+                sounds[run].push_back(events[i]);
+            }
+        }
+        const size_t from = log.size();
+        link.session.postAudioLoss();
+        phone.settle();
+        for (size_t i = from; i < log.size(); ++i) {
+            lossSent[run] = lossSent[run] || log[i] == "hu ch=0 fl=0b 0013 08031001";
+        }
+        phone.leave();
+        if (!waitEnded(link.session)) {
+            return format("run %d: the session did not end", run);
+        }
+    }
+    std::vector<unsigned> channels, types, keys[3];
+    if (description[0].empty() || description[1] != description[0]) {
+        return "the car's no changed the description of a session without the box";
+    }
+    // The wheel's track rocker reaches the phone as next and previous track (EvoKnob, with the box): both key codes
+    // are on the input channel of every description, with the box or without, as the template has them.
+    for (int run = 0; run < 3; run += 2) {
+        if (!declared(description[run], channels, types, &keys[run]) ||
+            std::count(keys[run].begin(), keys[run].end(), aa::AAK_MEDIA_NEXT) != 1 ||
+            std::count(keys[run].begin(), keys[run].end(), aa::AAK_MEDIA_PREVIOUS) != 1) {
+            return format("run %d: next and previous track not declared on the input channel", run);
+        }
+    }
+    if (keys[0] != keys[2]) {
+        return "the box changed the input channel's key codes";
+    }
+    if (!declared(description[0], channels, types) || audioTypeOf(channels, types, 9) != ~0u ||
+        audioTypeOf(channels, types, 8) != 2) {
+        return "without the box: channel 9 declared or the prompts not system sound: " + description[0];
+    }
+    if (!declared(description[2], channels, types) || audioTypeOf(channels, types, 9) != 3 ||
+        audioTypeOf(channels, types, 8) != 1) {
+        return "with the car's yes: channel 9 missing or the prompts not GUIDANCE: " + description[2];
+    }
+    // The music offers one configuration, 48 kHz: a phone offered 44.1 kHz first closed every session before setting
+    // its sound up.
+    std::vector<unsigned> rates;
+    if (!declared(description[2], channels, types, nullptr, &rates) ||
+        rates != std::vector<unsigned>(1, aa::kMediaRate) || aa::kMediaRate != 48000) {
+        return "with the car's yes: the music does not offer 48 kHz alone: " + description[2];
+    }
+    if (!declared(description[0], channels, types, nullptr, &rates) || !rates.empty()) {
+        return "without the box: a music sink offered";
+    }
+    if (!sounds[0].empty() || !sounds[1].empty() || lossSent[0] || lossSent[1]) {
+        return "a session on Bluetooth reached the sound callback or told the phone of a loss";
+    }
+    const std::vector<std::string> want = {
+        "sound ch=8 start config=1 -", "sound ch=8 data config=0 11223344",         "sound ch=8 stop config=0 -",
+        "sound ch=9 start config=0 -", "sound ch=9 data config=0 0001020304050607", "sound ch=9 stop config=0 -",
+    };
+    if (sounds[2] != want) {
+        std::string got;
+        for (size_t i = 0; i < sounds[2].size(); ++i) {
+            got += (i ? " | " : "") + sounds[2][i];
+        }
+        return "with the car's yes, the callback got: " + got;
+    }
+    if (!lossSent[2]) {
+        return "with the car's yes, a posted loss did not reach the phone as AudioFocusNotification LOSS";
+    }
+    return std::string();
+}
+
+// The phone's track details (channel 12, 0x8003: title 1, artist 2, album 3; core/media_metadata.hpp): handed to the
+// callback when they change and only then; nothing for a message without them or a malformed one; the playback state
+// beside them changes nothing; each session starts from none, so the same details reach the callback again in the
+// next one. Kept out of the golden. An empty verdict: passed.
+std::vector<std::string> g_tracks;
+pthread_mutex_t g_tracksMutex = PTHREAD_MUTEX_INITIALIZER;
+void onTrack(const aa::MediaMetadata& m, void*) {
+    pthread_mutex_lock(&g_tracksMutex);
+    g_tracks.push_back(m.title + "|" + m.artist + "|" + m.album);
+    pthread_mutex_unlock(&g_tracksMutex);
+}
+Bytes trackMessage(const char* title, const char* artist, const char* album) {
+    Bytes body;
+    aa::pb::appendString(body, 1, title);
+    aa::pb::appendString(body, 2, artist);
+    aa::pb::appendString(body, 3, album);
+    aa::pb::appendUint(body, 6, 215);  // the duration: not kept
+    return bytes({0x80, 0x03}) + body;
+}
+std::string trackDetailsSession() {
+    int first[2], second[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, first) != 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, second) != 0) {
+        return "socketpair";
+    }
+    pthread_mutex_lock(&g_tracksMutex);
+    g_tracks.clear();
+    pthread_mutex_unlock(&g_tracksMutex);
+    aa::AASession session;
+    watch(session, true);
+    session.setMediaMetadataCallback(onTrack, nullptr);
+    for (int run = 0; run < 2; ++run) {
+        int* fds = run ? second : first;
+        if (!session.start(fds[0])) {
+            return format("session %d start", run + 1);
+        }
+        std::vector<std::string> log;
+        Phone phone(fds[1], log);
+        phone.handshake();
+        phone.discover();
+        phone.send(12, kSealedCtl, bytes({0x00, 0x07, 0x08, 0x00, 0x10, 12}));
+        phone.send(12, kSealed, trackMessage("T1", "A1", "B1"));
+        if (run == 0) {
+            phone.send(12, kSealed, trackMessage("T1", "A1", "B1"));         // the same again: nothing
+            phone.send(12, kSealed, bytes({0x80, 0x01, 0x08, 0x02}));        // the playback state
+            phone.send(12, kSealed, bytes({0x80, 0x03, 0x30, 0x05}));        // no title, artist or album: nothing
+            phone.send(12, kSealed, bytes({0x80, 0x03, 0x0a, 0x09, 0x41}));  // cut: nothing
+            phone.send(12, kSealed, bytes({0x80, 0x03, 0x08, 0x01}));        // a varint for the title: nothing
+            phone.send(12, kSealed, trackMessage("T2", "A1", "B1"));
+            phone.send(12, kSealed, trackMessage("T1", "A1", "B1"));
+        }
+        phone.settle();
+        phone.leave();
+        if (!waitEnded(session)) {
+            return format("session %d did not end", run + 1);
+        }
+    }
+    session.stop();
+    close(first[1]);
+    close(second[1]);
+    pthread_mutex_lock(&g_tracksMutex);
+    const std::vector<std::string> got = g_tracks;
+    pthread_mutex_unlock(&g_tracksMutex);
+    const char* want[] = {"T1|A1|B1", "T2|A1|B1", "T1|A1|B1", "T1|A1|B1"};
+    std::string seen;
+    for (size_t i = 0; i < got.size(); ++i) {
+        seen += (i ? ", " : "") + got[i];
+    }
+    if (got.size() != 4) {
+        return "the callback had " + seen;
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        if (got[i] != want[i]) {
+            return "the callback had " + seen;
+        }
+    }
+    return std::string();
+}
+
+// The fuel the car says it runs on (platform/car_vehicle.cpp, CarVehicle::fuelQuery): asked once at each discovery,
+// and what it answers is the fuel declared; a query that says nothing leaves the description of before. Kept out of
+// the golden. An empty verdict: passed.
+unsigned g_fuelAsked;
+bool g_fuelKnown;
+bool carFuel(aa::FuelType* fuel, void*) {
+    ++g_fuelAsked;
+    if (g_fuelKnown) {
+        *fuel = aa::FuelType::kDiesel;
+    }
+    return g_fuelKnown;
+}
+std::string carFuelAsked() {
+    std::string description[3];  // no query, a query that says nothing, a query that says diesel
+    for (int run = 0; run < 3; ++run) {
+        g_fuelAsked = 0;
+        g_fuelKnown = run == 2;
+        std::vector<std::string> log;
+        Link link;
+        if (run > 0) {
+            link.session.setCarFuel(carFuel, nullptr);
+        }
+        Phone phone(link.phoneFd, log);
+        phone.handshake();
+        phone.discover();
+        for (size_t i = 0; i < log.size(); ++i) {
+            description[run] = log[i].find(" 0006 ") != std::string::npos ? log[i] : description[run];
+        }
+        phone.leave();
+        if (!waitEnded(link.session)) {
+            return format("run %d: the session did not end", run);
+        }
+        if (g_fuelAsked != (run > 0 ? 1u : 0u)) {
+            return format("run %d: the fuel asked %u times at one discovery", run, g_fuelAsked);
+        }
+    }
+    if (description[0].empty() || description[1] != description[0]) {
+        return "a fuel query that says nothing changed the description";
+    }
+    // Unleaded (1) becomes diesel (4): the same length, one hex digit apart.
+    size_t differing = 0;
+    for (size_t i = 0; i < description[0].size() && i < description[2].size(); ++i) {
+        differing += description[0][i] != description[2][i] ? 1 : 0;
+    }
+    if (description[2].size() != description[0].size() || differing != 1 ||
+        description[2].find("1804") == std::string::npos) {
+        return "the car's diesel not declared alone in place of unleaded: " + description[2];
+    }
+    return std::string();
+}
+
+// The car's other readings (core/car_sensors.hpp), out of the golden: each discovery hands the platform's trim the
+// sensors the car gave a value for since the program started (none before the first, kept for the next phone of the
+// same session object); a sensor the phone starts gets its value at once, or a transient error while the car gives
+// none, then each change and only a change, and OK before the value once it is back. An empty verdict: passed.
+int g_trims = 0;
+uint32_t g_trimSensors = 0;
+int recordTrim(std::vector<uint8_t>&, uint32_t carSensors) {
+    ++g_trims;
+    g_trimSensors = carSensors;
+    return 0;
+}
+// The head unit's messages on the sensor channel since `from`, as "id body", joined with '|'.
+std::string sensorTrail(const std::vector<std::string>& log, size_t from) {
+    const std::string head = "hu ch=1 fl=0b ";
+    std::string trail;
+    for (size_t i = from; i < log.size(); ++i) {
+        if (log[i].compare(0, head.size(), head) == 0) {
+            trail += (trail.empty() ? "" : "|") + log[i].substr(head.size());
+        }
+    }
+    return trail;
+}
+std::string carReadingsTold(Link& link, std::vector<std::string>& log) {
+    Phone phone(link.phoneFd, log);
+    phone.handshake();
+    phone.discover();
+    if (g_trims != 1 || g_trimSensors != 0) {
+        return format("first discovery: the trim called %d times, with 0x%x", g_trims, g_trimSensors);
+    }
+    // GEAR started while the car gave nothing: the start response, then a transient error.
+    size_t from = log.size();
+    phone.send(1, kSealed, bytes({0x80, 0x01, 0x08, 0x08}));
+    phone.settle();
+    std::string trail = sensorTrail(log, from);
+    if (trail != "8002 0800|8004 08081002") {
+        return "gear started without a value: " + trail;
+    }
+    // Then the car's values, as they change.
+    struct Step {
+        const char* what;
+        bool hasGear;
+        int32_t gear;
+        bool hasOdometer;
+        const char* expected;
+    };
+    const Step steps[] = {
+        {"park", true, aa::kGearPark, false, "8004 08081001|8003 42020865"},
+        {"park again", true, aa::kGearPark, false, ""},
+        {"reverse", true, aa::kGearReverse, false, "8003 42020866"},
+        {"an odometer the phone did not start", true, aa::kGearReverse, true, ""},
+        {"no gear", false, 0, true, "8004 08081002"},
+        {"no gear again", false, 0, true, ""},
+        {"drive", true, aa::kGearDrive, true, "8004 08081001|8003 42020864"},
+    };
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i) {
+        aa::CarReadings r;
+        r.hasGear = steps[i].hasGear;
+        r.gear = steps[i].gear;
+        r.hasOdometer = steps[i].hasOdometer;
+        r.odometerKm = 12345;
+        from = log.size();
+        link.session.postCarReadings(r);
+        phone.settle();
+        trail = sensorTrail(log, from);
+        if (trail != steps[i].expected) {
+            return std::string(steps[i].what) + ": '" + trail + "' instead of '" + steps[i].expected + "'";
+        }
+    }
+    // Everything the car reads, before the phone leaves.
+    aa::CarReadings all;
+    all.hasGear = all.hasParkingBrake = all.hasTemperature = all.hasOdometer = all.hasFuelRange = all.hasLowFuel = true;
+    all.gear = aa::kGearDrive;
+    all.parkingBrake = false;
+    all.temperatureE3 = -5500;
+    all.odometerKm = 12345;
+    all.fuelRangeKm = 523;
+    all.lowFuel = false;
+    link.session.postCarReadings(all);
+    phone.leave();
+    if (!waitEnded(link.session)) {
+        return "the first phone's session did not end";
+    }
+    // The next phone, on the same session: the five sensors declared, each started gets the latest value.
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0 || !link.session.start(fds[0])) {
+        return "second connection";
+    }
+    Phone next(fds[1], log);
+    next.handshake();
+    next.discover();
+    std::string verdict;
+    if (g_trims != 2 || g_trimSensors != ((1u << 5) | (1u << 6) | (1u << 7) | (1u << 8) | (1u << 11))) {
+        verdict = format("second discovery: the trim called %d times, with 0x%x", g_trims, g_trimSensors);
+    }
+    from = log.size();
+    next.send(1, kSealed, bytes({0x80, 0x01, 0x08, 0x0b}));  // ENVIRONMENT
+    next.send(1, kSealed, bytes({0x80, 0x01, 0x08, 0x06}));  // FUEL
+    next.send(1, kSealed, bytes({0x80, 0x01, 0x08, 0x05}));  // ODOMETER
+    next.send(1, kSealed, bytes({0x80, 0x01, 0x08, 0x07}));  // PARKING_BRAKE
+    next.settle();
+    trail = sensorTrail(log, from);
+    if (verdict.empty() && trail !=
+                               "8002 0800|8003 5a0b0884d5ffffffffffffff01|8002 0800|8003 320610f8f51f1800|"
+                               "8002 0800|8003 2a0408bac407|8002 0800|8003 3a020800") {
+        verdict = "the next phone's sensors: " + trail;
+    }
+    next.leave();
+    if (!waitEnded(link.session) && verdict.empty()) {
+        verdict = "the second phone's session did not end";
+    }
+    close(fds[1]);
+    return verdict;
+}
+std::string carReadings() {
+    g_trims = 0;
+    g_trimSensors = 0;
+    aa::setDiscoveryTrim(recordTrim);
+    std::vector<std::string> log;
+    std::string verdict;
+    {
+        Link link;
+        verdict = carReadingsTold(link, log);
+    }
+    aa::setDiscoveryTrim(nullptr);
+    return verdict;
+}
+
+// Sound through Android Auto, the music acked as the car plays it (core/played_acks.hpp). With the output's counts
+// (CarAudio::takenQuery), the music's setup gives the phone the wider window; a message of channel 9 is acked once its
+// end is within the lead of what the output took (here 16 bytes: 40 bytes a second), or a second after it came; what
+// still waits when the stream stops, or starts again with another session id, is acked at once with the id it came
+// with; a prompt as it comes. Without the counts, the music as it comes in the usual window. On the test's clock. An
+// empty verdict: passed.
+std::atomic<uint32_t> g_given, g_taken;  // the car output's counts
+void onCountedSound(uint8_t channel, aa::AudioEvent ev, uint32_t, const uint8_t*, size_t len, void*) {
+    if (channel == aa::channel::kMediaAudio && ev == aa::AudioEvent::kData) {
+        g_given += static_cast<uint32_t>(len);
+    }
+}
+bool carCounts(uint8_t channel, uint32_t* given, uint32_t* taken, uint32_t* perSecond, void*) {
+    if (channel != aa::channel::kMediaAudio) {
+        return false;
+    }
+    *given = g_given.load();
+    *taken = g_taken.load();
+    *perSecond = 40;  // a lead of 16 bytes: two messages of 8
+    return true;
+}
+unsigned acksOn(const std::vector<std::string>& log, unsigned channel) {
+    const std::string ack = format("hu ch=%u fl=0b 8004 ", channel);
+    unsigned n = 0;
+    for (size_t i = 0; i < log.size(); ++i) {
+        n += log[i].compare(0, ack.size(), ack) == 0 ? 1 : 0;
+    }
+    return n;
+}
+// The last music acks of the log, from the newest: the session ids they carry.
+std::string lastAckIds(const std::vector<std::string>& log, unsigned count) {
+    const std::string ack = "hu ch=9 fl=0b 8004 ";
+    std::string ids;
+    for (size_t i = log.size(); i-- > 0 && count > 0;) {
+        if (log[i].compare(0, ack.size(), ack) == 0) {
+            ids += log[i].substr(ack.size(), 4) + " ";
+            --count;
+        }
+    }
+    return ids;
+}
+
+std::string musicAckedAsPlayed() {
+    for (int counted = 0; counted < 2; ++counted) {
+        g_carTakesSound = true;
+        g_given = g_taken = 0;
+        fake::SessionClock clock;
+        std::vector<std::string> log;
+        Link link(true, &clock);
+        link.session.setAudioPath(carTakesSound, onCountedSound, nullptr, counted ? carCounts : nullptr);
+        Phone phone(link.phoneFd, log);
+        phone.handshake();
+        phone.discover();
+        phone.send(8, kSealedCtl, bytes({0x00, 0x07, 0x08, 0x00, 0x10, 0x08}));
+        phone.send(9, kSealedCtl, bytes({0x00, 0x07, 0x08, 0x00, 0x10, 0x09}));
+        phone.send(8, kSealed, bytes({0x80, 0x00, 0x08, 0x01}));
+        phone.send(9, kSealed, bytes({0x80, 0x00, 0x08, 0x03}));
+        phone.send(8, kSealed, bytes({0x80, 0x01, 0x08, 0x02}));
+        phone.send(9, kSealed, bytes({0x80, 0x01, 0x08, 0x05}));  // the music, its stream's session 5
+        const Bytes music = bytes({0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 1}) + counting(8, 0);
+        for (int i = 0; i < 3; ++i) {
+            phone.send(9, kSealed, music);
+        }
+        phone.send(8, kSealed, bytes({0x00, 0x00, 0, 0, 0, 0, 0, 0, 0x30, 0x39, 0x11, 0x22, 0x33, 0x44}));
+        phone.settle();
+        const std::string who = counted ? "with the car's counts" : "without them";
+        const std::string setup = counted ? "hu ch=9 fl=0b 8003 080210201800" : "hu ch=9 fl=0b 8003 0802100a1800";
+        if (std::find(log.begin(), log.end(), setup) == log.end()) {
+            return who + ": the music's setup answer is not " + setup.substr(19);
+        }
+        if (!counted) {
+            if (acksOn(log, 9) != 3 || acksOn(log, 8) != 1) {
+                return format("without the car's counts: %u music and %u prompt acks, want 3 and 1", acksOn(log, 9),
+                              acksOn(log, 8));
+            }
+            phone.leave();
+            if (!waitEnded(link.session)) {
+                return "without the car's counts: the session did not end";
+            }
+            continue;
+        }
+        // Nothing taken: the first two end within the lead and are acked as they come; the third waits.
+        if (acksOn(log, 9) != 2 || acksOn(log, 8) != 1) {
+            return format("%s: %u music and %u prompt acks before any sound was taken, want 2 and 1", who.c_str(),
+                          acksOn(log, 9), acksOn(log, 8));
+        }
+        g_taken = 8;  // the first message's sound taken: the third is within the lead
+        phone.settle();
+        if (acksOn(log, 9) != 3 || lastAckIds(log, 1) != "0805 ") {
+            return format("%s: %u music acks once the first sound was taken, want 3 with session 5", who.c_str(),
+                          acksOn(log, 9));
+        }
+        // Two more, past the lead: acked a second after they came, not before.
+        phone.send(9, kSealed, music);
+        phone.send(9, kSealed, music);
+        phone.settle();
+        clock.advance(999);
+        clock.seen(link.session);
+        phone.settle();
+        if (acksOn(log, 9) != 3) {
+            return format("%s: %u music acks 999 ms later, want 3", who.c_str(), acksOn(log, 9));
+        }
+        clock.advance(1);
+        clock.seen(link.session);
+        phone.settle();
+        if (acksOn(log, 9) != 5 || link.session.takeForcedAcks() != 2) {
+            return format("%s: %u music acks a second later, want 5, two of them forced", who.c_str(), acksOn(log, 9));
+        }
+        // Two more waiting, then the stream starts again as session 6: acked at once, with session 5.
+        phone.send(9, kSealed, music);
+        phone.send(9, kSealed, music);
+        phone.settle();
+        if (acksOn(log, 9) != 5) {
+            return format("%s: %u music acks for sound past the lead, want 5", who.c_str(), acksOn(log, 9));
+        }
+        phone.send(9, kSealed, bytes({0x80, 0x01, 0x08, 0x06}));
+        phone.settle();
+        if (acksOn(log, 9) != 7 || lastAckIds(log, 2) != "0805 0805 ") {
+            return format("%s: %u music acks at the new start, ids %s, want 7 with session 5", who.c_str(),
+                          acksOn(log, 9), lastAckIds(log, 2).c_str());
+        }
+        // One more, then the stream stops: acked at once, with session 6.
+        phone.send(9, kSealed, music);
+        phone.settle();
+        phone.send(9, kSealed, bytes({0x80, 0x02}));
+        phone.settle();
+        if (acksOn(log, 9) != 8 || lastAckIds(log, 1) != "0806 ") {
+            return format("%s: %u music acks once the stream stopped, ids %s, want 8 with session 6", who.c_str(),
+                          acksOn(log, 9), lastAckIds(log, 1).c_str());
+        }
+        phone.leave();
+        if (!waitEnded(link.session)) {
+            return who + ": the session did not end";
+        }
+    }
+    return std::string();
+}
+
+// One guidance at a time (postCarGuidance, the car's own navigation), with three phones in turn on one session object,
+// as the service's. Never posted, or posted as not guiding: every request answered PROJECTED, whatever it asks, nothing
+// unrequested, as the golden. While the car guides: a phone given the focus is told NATIVE once, unrequested, and its
+// requests are answered NATIVE; when it stops nothing is sent, the next request is answered PROJECTED. The car's state
+// outlives a session; a new phone never given the focus is told nothing when it changes. One line of the session's log
+// when the phone's focus changes for it, however often the car posts its state. Kept out of the golden. An empty
+// verdict: passed.
+unsigned focusTold(const std::vector<std::string>& log, bool native) {
+    return static_cast<unsigned>(linesStarting(log, native ? "hu ch=0 fl=0b 000e 0801" : "hu ch=0 fl=0b 000e 0802"));
+}
+
+// What the session prints (its log, on stdout) from construction to text(), caught in a temporary file.
+class PrintedLines {
+public:
+    PrintedLines() : file_(tmpfile()), saved_(-1) {
+        fflush(stdout);
+        saved_ = file_ ? dup(1) : -1;
+        if (saved_ >= 0 && dup2(fileno(file_), 1) < 0) {
+            close(saved_);
+            saved_ = -1;
+        }
+    }
+    ~PrintedLines() {
+        text();
+        if (file_) {
+            fclose(file_);
+        }
+    }
+    // Everything printed so far; stdout goes back where it went before.
+    std::string text() {
+        fflush(stdout);
+        if (saved_ >= 0) {
+            dup2(saved_, 1);
+            close(saved_);
+            saved_ = -1;
+        }
+        std::string out;
+        if (file_) {
+            rewind(file_);
+            char buf[4096];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof(buf), file_)) > 0) {
+                out.append(buf, n);
+            }
+        }
+        return out;
+    }
+    bool caught() const { return saved_ >= 0; }
+
+private:
+    FILE* file_;
+    int saved_;
+};
+
+unsigned occurrences(const std::string& text, const char* what) {
+    unsigned n = 0;
+    for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + 1)) {
+        ++n;
+    }
+    return n;
+}
+
+std::string carGuidance() {
+    const Bytes asks = bytes({0x00, 0x0d, 0x08, 0x02}), releases = bytes({0x00, 0x0d, 0x08, 0x01});
+    aa::AASession session;
+    watch(session, true);
+    std::string verdict;
+    for (int run = 0; run < 3 && verdict.empty(); ++run) {
+        int pair[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0 || !session.start(pair[0])) {
+            return format("phone %d: no session", run + 1);
+        }
+        std::vector<std::string> log;
+        Phone phone(pair[1], log);
+        phone.handshake();
+        phone.discover();
+        if (run == 0) {
+            session.postCarGuidance(false);  // as the service posts it every 100 ms while the car does not guide
+            phone.send(0, kSealed, asks);
+            phone.send(0, kSealed, releases);
+            session.postCarGuidance(false);
+            phone.settle();
+            if (focusTold(log, false) != 2 || focusTold(log, true) != 0) {
+                verdict = format("without the car's guidance: %u PROJECTED and %u NATIVE, want 2 and 0",
+                                 focusTold(log, false), focusTold(log, true));
+            }
+            PrintedLines printed;
+            session.postCarGuidance(true);  // the phone holds the focus: told once
+            phone.settle();
+            session.postCarGuidance(true);
+            session.postAudioLoss();  // another turn of car input (nothing sent without the sound box)
+            phone.settle();
+            if (verdict.empty() && (focusTold(log, true) != 1 || focusTold(log, false) != 2)) {
+                verdict = format("the car's guidance started: %u NATIVE told, want 1", focusTold(log, true));
+            }
+            phone.send(0, kSealed, asks);
+            phone.send(0, kSealed, releases);
+            phone.settle();
+            if (verdict.empty() && (focusTold(log, true) != 3 || focusTold(log, false) != 2)) {
+                verdict = format("requests while the car guides: %u NATIVE and %u PROJECTED, want 3 and 2",
+                                 focusTold(log, true), focusTold(log, false));
+            }
+            session.postCarGuidance(false);
+            phone.settle();
+            session.postCarGuidance(false);
+            session.postAudioLoss();
+            phone.settle();
+            if (verdict.empty() && (focusTold(log, true) != 3 || focusTold(log, false) != 2)) {
+                verdict = "the end of the car's guidance told the phone a navigation focus";
+            }
+            phone.send(0, kSealed, asks);
+            phone.settle();
+            if (verdict.empty() && focusTold(log, false) != 3) {
+                verdict = "the request after the car's guidance was not answered PROJECTED";
+            }
+            const bool caught = printed.caught();
+            const std::string text = printed.text();
+            const unsigned started = occurrences(text, "navigation focus NATIVE, told to the phone unrequested");
+            const unsigned ended = occurrences(text, "navigation focus PROJECTED again at the phone's next request");
+            if (verdict.empty() && (!caught || started != 1 || ended != 1)) {
+                verdict =
+                    format("the session's log: %u line(s) for the start, %u for the end, want 1 and 1", started, ended);
+            }
+        } else if (run == 1) {
+            phone.settle();
+            const unsigned told = focusTold(log, true) + focusTold(log, false);
+            phone.send(0, kSealed, asks);
+            phone.settle();
+            if (told != 0) {
+                verdict = "a change of the car's guidance before this phone came was told to it";
+            } else if (focusTold(log, true) != 1 || focusTold(log, false) != 0) {
+                verdict = "the car's guidance did not outlive the session: the next phone's request got PROJECTED";
+            }
+            session.postCarGuidance(false);
+            phone.send(0, kSealed, asks);  // this phone leaves holding the focus
+            phone.settle();
+        } else {
+            session.postCarGuidance(true);
+            phone.settle();
+            if (focusTold(log, true) + focusTold(log, false) != 0) {
+                verdict = "a new phone never given the focus was told NATIVE: the last phone's focus was kept";
+            }
+        }
+        phone.leave();
+        if (verdict.empty() && !waitEnded(session)) {
+            verdict = format("phone %d: the session did not end", run + 1);
+        }
+        close(pair[1]);
+        if (run == 0) {
+            session.postCarGuidance(true);  // between this phone and the next
+        }
+    }
+    session.stop();
+    return verdict;
+}
+
+// The car's answer when the phone's guidance stops its own (setCarGuidanceStop), and how often it was asked.
+std::atomic<int> g_carStops(0);
+std::atomic<bool> g_carStopsIts(true);
+bool carStopsItsGuidance(void*) {
+    ++g_carStops;
+    return g_carStopsIts;
+}
+
+// The phone's guidance stops the car's (setCarGuidanceStop), with one phone through the steps below, then a second. The
+// car is asked once per start of the phone's guidance while it guides: the phone's PROJECTED request, or its guidance
+// state turning active; never for a repeat in the same guidance (rerouting included), never without the car's
+// guidance. With the car's yes the phone gets PROJECTED, a phone told NATIVE before gets it back unrequested; with its
+// no, or once the car kept guiding through its stops, NATIVE as before. A car's guidance started after the stop took is
+// the user's: NATIVE, as before. A new phone starts afresh. Kept out of the golden. An empty verdict: passed.
+std::string carGuidanceStopped() {
+    const Bytes asks = bytes({0x00, 0x0d, 0x08, 0x02}), releases = bytes({0x00, 0x0d, 0x08, 0x01});
+    const Bytes active = bytes({0x80, 0x03, 0x08, 0x01}), inactive = bytes({0x80, 0x03, 0x08, 0x02});
+    const Bytes rerouting = bytes({0x80, 0x03, 0x08, 0x03});
+    g_carStops = 0;
+    g_carStopsIts = true;
+    aa::AASession session;
+    watch(session, true);
+    session.setCarGuidanceStop(carStopsItsGuidance, nullptr);
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0 || !session.start(pair[0])) {
+        return "no session";
+    }
+    std::vector<std::string> log;
+    Phone phone(pair[1], log);
+    phone.handshake();
+    phone.discover();
+    std::string verdict;
+    // Each step: what the phone was told so far (PROJECTED, NATIVE) and how often the car was asked.
+    struct Want {
+        const char* step;
+        unsigned projected, native;
+        int stops;
+    };
+    const auto check = [&](const Want& want) {
+        if (verdict.empty() && (focusTold(log, false) != want.projected || focusTold(log, true) != want.native ||
+                                g_carStops != want.stops)) {
+            verdict = format("%s: %u PROJECTED, %u NATIVE, %d stop(s) asked; want %u, %u, %d", want.step,
+                             focusTold(log, false), focusTold(log, true), static_cast<int>(g_carStops), want.projected,
+                             want.native, want.stops);
+        }
+    };
+    PrintedLines printed;
+    session.postCarGuidance(true);
+    phone.settle();
+    phone.send(10, kSealed, active);  // started by its state: asked, nothing to tell a phone never given a focus
+    phone.settle();
+    session.postCarKeptGuidance();
+    phone.settle();
+    check({"started by its state, then kept", 0, 0, 1});
+    phone.send(0, kSealed, asks);  // the same guidance, after the car kept its own: NATIVE
+    phone.send(10, kSealed, inactive);
+    phone.send(0, kSealed, releases);
+    phone.settle();
+    check({"kept, then the phone's guidance ends", 0, 2, 1});
+    phone.send(0, kSealed, asks);  // a start: asked, PROJECTED
+    phone.send(10, kSealed, active);
+    phone.send(10, kSealed, rerouting);
+    phone.send(10, kSealed, active);
+    phone.send(0, kSealed, asks);  // the same guidance: not asked again, still PROJECTED
+    phone.settle();
+    check({"started by its request", 2, 2, 2});
+    session.postCarGuidance(false);  // the stop took: nothing to tell
+    phone.settle();
+    session.postCarGuidance(true);  // the user starts a car's route over the phone's: NATIVE, as before
+    phone.settle();
+    phone.send(0, kSealed, asks);
+    phone.settle();
+    check({"a car's guidance started after the stop", 2, 4, 2});
+    phone.send(10, kSealed, inactive);
+    phone.send(10, kSealed, active);  // a new start, by its state: asked, PROJECTED back unrequested
+    phone.settle();
+    check({"a phone told NATIVE starts again", 3, 4, 3});
+    session.postCarKeptGuidance();  // kept through the stops: NATIVE once, unrequested
+    phone.settle();
+    session.postCarKeptGuidance();
+    phone.settle();
+    phone.send(0, kSealed, asks);
+    phone.settle();
+    check({"kept", 3, 6, 3});
+    g_carStopsIts = false;  // the car's no (its keep file): NATIVE, as before
+    phone.send(0, kSealed, releases);
+    phone.send(0, kSealed, asks);
+    phone.settle();
+    check({"the car's no", 3, 8, 4});
+    g_carStopsIts = true;
+    session.postCarGuidance(false);  // no car's guidance: never asked
+    phone.send(0, kSealed, releases);
+    phone.send(0, kSealed, asks);
+    phone.send(10, kSealed, inactive);
+    phone.send(10, kSealed, active);
+    phone.settle();
+    check({"without the car's guidance", 5, 8, 4});
+    session.postCarGuidance(true);  // the phone holds PROJECTED: NATIVE, as before
+    phone.send(10, kSealed, inactive);
+    phone.send(10, kSealed, active);  // a start: asked, PROJECTED back; the phone leaves with the stop under way
+    phone.settle();
+    check({"leaving while the car stops its guidance", 6, 9, 5});
+    const bool caught = printed.caught();
+    const std::string text = printed.text();
+    const unsigned asked = occurrences(text, "NavigationFocusResponse(PROJECTED, the car's navigation stops guiding");
+    const unsigned back = occurrences(text, "the car's navigation stops guiding for it: navigation focus PROJECTED");
+    const unsigned kept = occurrences(text, "the car's navigation kept guiding: navigation focus NATIVE, told");
+    if (verdict.empty() && (!caught || asked != 2 || back != 2 || kept != 1)) {
+        verdict = format(
+            "the session's log: %u, %u and %u line(s) for the answers, the focus back and the car kept; "
+            "want 2, 2 and 1",
+            asked, back, kept);
+    }
+    phone.leave();
+    if (verdict.empty() && !waitEnded(session)) {
+        verdict = "the session did not end";
+    }
+    close(pair[1]);
+    // A new phone starts afresh: nothing of the last one's guidance or of the stop for it, nor of what the car posted
+    // between the two phones (a change of its guidance, a guidance kept).
+    session.postCarGuidance(false);
+    session.postCarGuidance(true);
+    session.postCarKeptGuidance();
+    int next[2];
+    if (verdict.empty() && (socketpair(AF_UNIX, SOCK_STREAM, 0, next) != 0 || !session.start(next[0]))) {
+        verdict = "second phone: no session";
+    } else if (verdict.empty()) {
+        std::vector<std::string> secondLog;
+        Phone second(next[1], secondLog);
+        second.handshake();
+        second.discover();
+        second.send(0, kSealed, bytes({0x00, 0x0d}));  // no type: no start, no stop under way: NATIVE
+        second.send(0, kSealed, asks);                 // its first start: asked, PROJECTED
+        second.settle();
+        session.postAudioLoss();  // another turn of car input
+        second.settle();
+        if (focusTold(secondLog, false) != 1 || focusTold(secondLog, true) != 1 || g_carStops != 6) {
+            verdict = format("second phone: %u PROJECTED, %u NATIVE, %d stop(s) asked; want 1, 1, 6",
+                             focusTold(secondLog, false), focusTold(secondLog, true), static_cast<int>(g_carStops));
+        }
+        second.leave();
+        if (verdict.empty() && !waitEnded(session)) {
+            verdict = "second phone: the session did not end";
+        }
+        close(next[1]);
+    }
+    session.stop();
+    return verdict;
+}
 
 void timedOut(int) {
     static const char msg[] = "FAIL test-session-phone: no progress\n";
@@ -1020,7 +2743,6 @@ int main(int argc, char** argv) {
     const char* golden = writing ? argv[2] : (argc == 2 ? argv[1] : "tests/fixtures/session_phone.golden");
     signal(SIGPIPE, SIG_IGN);
     signal(SIGALRM, timedOut);
-    writeVehicleFile();
     alarm(300);
     SSL_library_init();
     SSL_load_error_strings();
@@ -1040,6 +2762,43 @@ int main(int argc, char** argv) {
             out.push_back("cb " + events[k]);
         }
     }
+    const std::string audioFocus = writing ? std::string() : audioFocusProtobuf();
+    takeEvents();
+    const std::string quiet = writing ? std::string() : quietPhone();
+    takeEvents();
+    const std::string broken = writing ? std::string() : brokenStream();
+    takeEvents();
+    const std::string corrupted = writing ? std::string() : corruptedRecord();
+    takeEvents();
+    const std::string handshake = writing ? std::string() : handshakeFailures();
+    const std::string closedTls = writing ? std::string() : closedAfterMessage();
+    const std::string deadline = writing ? std::string() : tlsDeadline();
+    const std::string tlsLimits = writing ? std::string() : tlsBounds();
+    takeEvents();
+    const std::string stalled = writing ? std::string() : stalledSend();
+    const std::string keyframe = writing ? std::string() : keyframeAfterLoss();
+    takeEvents();
+    const std::string givenUp = writing ? std::string() : carGivesUp();
+    takeEvents();
+    const std::string plainLogged = writing ? std::string() : plainAfterTls();
+    takeEvents();
+    const std::string deferredFocus = writing ? std::string() : deferredFocusOnSetup();
+    takeEvents();
+    const std::string sound = writing ? std::string() : phoneSound();
+    takeEvents();
+    const std::string musicAcks = writing ? std::string() : musicAckedAsPlayed();
+    takeEvents();
+    const std::string guidance = writing ? std::string() : carGuidance();
+    takeEvents();
+    const std::string guidanceStopped = writing ? std::string() : carGuidanceStopped();
+    takeEvents();
+    const std::string fuel = writing ? std::string() : carFuelAsked();
+    takeEvents();
+    const std::string tracks = writing ? std::string() : trackDetailsSession();
+    takeEvents();
+    const std::string readings = writing ? std::string() : carReadings();
+    takeEvents();
+    const bool oversized = writing || streamVideo(2);
     fflush(stdout);
     dup2(console, 1);
     close(sink);
@@ -1074,5 +2833,119 @@ int main(int argc, char** argv) {
         "PASS session with a fake phone: %u lines as the golden (TLS handshake, discovery, every channel, car input "
         "queues, odd fragments, cut frames, start/stop)\n",
         static_cast<unsigned>(out.size()));
+    if (!audioFocus.empty()) {
+        printf("FAIL session, audio focus protobuf: %s\n", audioFocus.c_str());
+        return 1;
+    }
+    puts("PASS session, audio focus protobuf: decodes field 1 across field order and varint width");
+    if (!quiet.empty()) {
+        printf("FAIL session, quiet phone: %s\n", quiet.c_str());
+        return 1;
+    }
+    puts("PASS session, quiet phone: answered pings keep it, unanswered ones end it within the silence limit");
+    if (!broken.empty()) {
+        printf("FAIL session, broken stream: %s\n", broken.c_str());
+        return 1;
+    }
+    puts("PASS session, broken stream: 16 encrypted frames in a row that give no record end it, 15 do not");
+    if (!corrupted.empty()) {
+        printf("FAIL session, corrupted record: %s\n", corrupted.c_str());
+        return 1;
+    }
+    puts("PASS session, corrupted record: it ends the session at once, nothing more is sent");
+    if (!handshake.empty()) {
+        printf("FAIL session, TLS handshake: %s\n", handshake.c_str());
+        return 1;
+    }
+    puts("PASS session, TLS handshake: a failed one ends it at once, one after TLS is ignored, 64 KiB at most");
+    if (!closedTls.empty()) {
+        printf("FAIL session, TLS closed after a message: %s\n", closedTls.c_str());
+        return 1;
+    }
+    puts("PASS session, TLS closed after a message in the same frame: it ends there, the message is not answered");
+    if (!deadline.empty()) {
+        printf("FAIL session, TLS deadline: %s\n", deadline.c_str());
+        return 1;
+    }
+    puts("PASS session, TLS deadline: a peer that never does TLS loses the connection 10 s after it came");
+    if (!tlsLimits.empty()) {
+        printf("FAIL session, TLS bounds: %s\n", tlsLimits.c_str());
+        return 1;
+    }
+    puts("PASS session, TLS bounds: no compression offered, one frame never opens into more than a message");
+    if (!stalled.empty()) {
+        printf("FAIL session, stalled send: %s\n", stalled.c_str());
+        return 1;
+    }
+    puts("PASS session, stalled send: a send that gives up partway through a frame ends it as lost");
+    if (!keyframe.empty()) {
+        printf("FAIL session, keyframe after a lost frame: %s\n", keyframe.c_str());
+        return 1;
+    }
+    puts("PASS session, keyframe after a lost frame: focus off and on, not in the first 5 s, once in 10 s");
+    if (!givenUp.empty()) {
+        printf("FAIL session, given up by the car: %s\n", givenUp.c_str());
+        return 1;
+    }
+    puts("PASS session, given up by the car from its video callback: connection closed, ended, not a goodbye");
+    if (!plainLogged.empty()) {
+        printf("FAIL session, messages in clear after TLS: %s\n", plainLogged.c_str());
+        return 1;
+    }
+    puts("PASS session, messages in clear after TLS: still handled, logged once per kind, pings not logged");
+    if (!oversized) {
+        fprintf(stderr, "FAIL session, oversized fragmented video followed by small video\n");
+        return 1;
+    }
+    puts("PASS session, oversized fragmented video followed by small video");
+    if (!deferredFocus.empty()) {
+        printf("FAIL session, deferred video focus: %s\n", deferredFocus.c_str());
+        return 1;
+    }
+    puts("PASS session, deferred video focus: flushed on video setup without needing a later wake");
+    if (!sound.empty()) {
+        printf("FAIL session, sound through Android Auto: %s\n", sound.c_str());
+        return 1;
+    }
+    puts("PASS session, sound through Android Auto: declared and played only with the car's yes, the loss told");
+    if (!fuel.empty()) {
+        printf("FAIL session, the car's fuel: %s\n", fuel.c_str());
+        return 1;
+    }
+    puts("PASS session, the car's fuel: asked once at each discovery, declared when the car says it");
+    if (!tracks.empty()) {
+        printf("FAIL session, the track's details: %s\n", tracks.c_str());
+        return 1;
+    }
+    puts(
+        "PASS session, the track's details: handed over when they change, none from a bad message, again each session");
+    if (!readings.empty()) {
+        printf("FAIL session, the car's readings: %s\n", readings.c_str());
+        return 1;
+    }
+    puts(
+        "PASS session, the car's readings: declared once given, each started sensor its value at once, a change only, "
+        "a transient error while none, OK once back, the latest to the next phone");
+    if (!musicAcks.empty()) {
+        printf("FAIL session, music acked as played: %s\n", musicAcks.c_str());
+        return 1;
+    }
+    puts(
+        "PASS session, music acked as played: within the lead or a second later, flushed with its own id, wider "
+        "window");
+    if (!guidance.empty()) {
+        printf("FAIL session, the car's own guidance: %s\n", guidance.c_str());
+        return 1;
+    }
+    puts(
+        "PASS session, the car's own guidance: navigation focus NATIVE while it guides, told once to a phone holding "
+        "it, PROJECTED otherwise and after");
+    if (!guidanceStopped.empty()) {
+        printf("FAIL session, the car's guidance stopped for the phone's: %s\n", guidanceStopped.c_str());
+        return 1;
+    }
+    puts(
+        "PASS session, the car's guidance stopped for the phone's: asked once per start of the phone's guidance while "
+        "it guides, PROJECTED with its yes, NATIVE with its no or once it kept guiding");
     return 0;
 }

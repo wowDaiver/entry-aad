@@ -11,6 +11,7 @@
 #include <cstdio>
 
 #include "evo_log.hpp"
+#include "kombi_most.hpp"
 #include "service_contract.hpp"
 
 namespace evo {
@@ -22,12 +23,16 @@ const char* const kTag = "KombiNav";
 const double kTickS = 0.25;
 const double kSettingEveryS = 1.0;  // how often the off file is looked at
 const double kWatchEveryS = 2.0;    // how often the BMW navigation is asked
+// The navigation answers a stop once its guidance controller has stopped, so the next read should find no guidance:
+// still guiding this long after the stop, it gets one more.
+const double kBmwStopCheckS = 5.0;
 const useconds_t kSliceUs = 50000;  // sleeps are cut in slices, so stop() is quick
 const double kRetryLinkS = 30.0;
 const int kLinkTries = 5;              // failed sends in a row without ever drawing: no KOMBI there
 const double kCancelRetryForS = 60.0;  // the cancel goes on through a link blip, except when quitting
 const double kCancelPauseS = 5.0;
 const int kExitTimeoutMs = 1500;  // Force Stop sends SIGKILL 10 s after 'quit': a short exit cancel
+const int kOfferSliceMs = 250;    // the wait for the announced port, in slices, so stop() is quick
 
 volatile sig_atomic_t g_arrowMayBeUp = 0;  // read by the fatal-signal handler
 
@@ -43,9 +48,11 @@ void doze(double seconds, bool (*quitting)(void*), void* self) {
 ArrowsConfig::ArrowsConfig()
     : clusterAddress("160.48.199.96"),
       clusterPort(30502),
+      offerWaitS(10.0),
       handle(0xC8),
       offFile(evo::contract::kKombiOff),
-      markerFile(evo::contract::kKombiShown) {}
+      markerFile(evo::contract::kKombiShown),
+      bmwStopCheckS(kBmwStopCheckS) {}
 
 SendOutcome Arrows::Output::send(const std::vector<Request>& requests, std::string* why) {
     return arrows_.link_.send(requests, why);
@@ -67,14 +74,23 @@ Arrows::Arrows(const ArrowsConfig& config)
       sessionEnded_(false),
       quit_(false),
       started_(false),
+      inboxRevision_(0),
+      guiding_(false),
       enabled_(false),
       settingCheckedAt_(-1e9),
       offUntilNextSession_(false),
       retryAt_(0),
       linkFailures_(0),
       marked_(false),
+      most_(nullptr),
+      mostOwns_(false),
+      offers_(nullptr),
+      port_(config_.clusterPort),
       bmwGuiding_(false),
-      watching_(false) {
+      watching_(false),
+      stop_(nullptr),
+      bmwStop_(config_.bmwStopCheckS),
+      bmwKept_(false) {
     pthread_mutex_init(&mu_, nullptr);
     pthread_mutex_init(&watchMu_, nullptr);
 }
@@ -89,6 +105,28 @@ bool Arrows::settingOn() const {
     return access(config_.offFile.c_str(), F_OK) != 0;
 }
 
+bool Arrows::bmwGuiding() {
+    pthread_mutex_lock(&watchMu_);
+    const bool guiding = bmwGuiding_;
+    pthread_mutex_unlock(&watchMu_);
+    return guiding;
+}
+
+bool Arrows::stopBmwGuidance() {
+    pthread_mutex_lock(&watchMu_);
+    const bool stops = stop_ && bmwStop_.want();
+    pthread_mutex_unlock(&watchMu_);
+    return stops;
+}
+
+bool Arrows::takeBmwKept() {
+    pthread_mutex_lock(&watchMu_);
+    const bool kept = bmwKept_;
+    bmwKept_ = false;
+    pthread_mutex_unlock(&watchMu_);
+    return kept;
+}
+
 bool Arrows::quitting(void* self) {
     Arrows* a = static_cast<Arrows*>(self);
     pthread_mutex_lock(&a->mu_);
@@ -97,29 +135,36 @@ bool Arrows::quitting(void* self) {
     return quit;
 }
 
-void Arrows::start(BmwProbe probe) {
+bool Arrows::watchWakes(void* self) {
+    Arrows* a = static_cast<Arrows*>(self);
+    pthread_mutex_lock(&a->watchMu_);
+    const bool due = a->bmwStop_.dueIn(upSec()) == 0;
+    pthread_mutex_unlock(&a->watchMu_);
+    return due || quitting(self);
+}
+
+void Arrows::start(BmwProbe probe, BmwStop stop) {
     if (started_) {
         return;
     }
     probe_ = probe;
     link_.armEmergencyCancel(graph_);
-    const GuideSettings& s = config_.guide;
-    ELOG(kTag,
-         "cluster/HUD arrows %s; KOMBI %s:%u handle 0x%X, approach %g mi, bar %s, BMW-guidance yield %s, lanes %s, "
-         "in-place %d",
-         settingOn() ? "ON" : "off (kombi-off)", config_.clusterAddress.c_str(),
-         static_cast<unsigned>(config_.clusterPort), config_.handle, s.approachMiles, s.hideBar ? "hidden" : "factory",
-         probe_ ? "on" : "off", s.lanes ? "on" : "off", s.inPlace);
     if (pthread_create(&worker_, nullptr, &Arrows::workerMain, this) != 0) {
         ELOG(kTag, "cannot start the worker thread: arrows disabled");
         return;
     }
     started_ = true;
     if (probe_) {
+        pthread_mutex_lock(&watchMu_);
+        stop_ = stop;  // before the watch starts: its thread then reads it without the lock
+        pthread_mutex_unlock(&watchMu_);
         if (pthread_create(&watcher_, nullptr, &Arrows::watchMain, this) == 0) {
             watching_ = true;
         } else {
             ELOG(kTag, "cannot start the BMW guidance watch: no yield");
+            pthread_mutex_lock(&watchMu_);
+            stop_ = nullptr;
+            pthread_mutex_unlock(&watchMu_);
         }
     }
 }
@@ -134,6 +179,9 @@ void Arrows::stop() {
     if (watching_) {
         pthread_join(watcher_, nullptr);
         watching_ = false;
+        pthread_mutex_lock(&watchMu_);
+        stop_ = nullptr;
+        pthread_mutex_unlock(&watchMu_);
     }
     pthread_join(worker_, nullptr);
     started_ = false;
@@ -144,7 +192,8 @@ void* Arrows::watchMain(void* self) {
     return nullptr;
 }
 
-// A thread of its own: the probe may block on D-Bus, the worker must not.
+// A thread of its own: the probe and the stop may block on D-Bus, the worker must not. Every 2 s, sooner when a stop of
+// the BMW guidance is wanted or due to be checked: each stop is sent on a state read just before, as iDrive's.
 void Arrows::watchBmwGuidance() {
     int last = -2;
     while (!quitting(this)) {
@@ -158,9 +207,32 @@ void Arrows::watchBmwGuidance() {
         }
         pthread_mutex_lock(&watchMu_);
         bmwGuiding_ = state == 1;
+        const BmwGuidanceStop::Step step = bmwStop_.next(upSec(), state);
+        bmwKept_ = bmwKept_ || step == BmwGuidanceStop::kKept;
         pthread_mutex_unlock(&watchMu_);
-        doze(kWatchEveryS, &Arrows::quitting, this);
+        if (most_) {
+            most_->setBmwGuiding(state == 1);
+        }
+        if (step == BmwGuidanceStop::kSend) {
+            sendBmwStop();
+        } else if (step == BmwGuidanceStop::kKept) {
+            ELOG(kTag, "BMW navigation still guides %g s after stop %u of %u: left guiding, the phone told so",
+                 config_.bmwStopCheckS, BmwGuidanceStop::kMaxStops, BmwGuidanceStop::kMaxStops);
+        }
+        doze(kWatchEveryS, &Arrows::watchWakes, this);
     }
+}
+
+// One stop of the BMW guidance for the phone's, and one line with what the navigation said.
+void Arrows::sendBmwStop() {
+    std::string why;
+    const bool answered = stop_(&why);
+    pthread_mutex_lock(&watchMu_);
+    bmwStop_.sent(upSec());
+    const unsigned sent = bmwStop_.sentCount();
+    pthread_mutex_unlock(&watchMu_);
+    ELOG(kTag, "BMW guidance stop %u of %u for the phone's guidance: %s%s", sent, BmwGuidanceStop::kMaxStops,
+         answered ? "the navigation answered" : "no answer from the navigation, ", answered ? "" : why.c_str());
 }
 
 void Arrows::onNavStatus(uint16_t id, const uint8_t* body, size_t size, void* arrows) {
@@ -213,7 +285,45 @@ void* Arrows::workerMain(void* self) {
     return nullptr;
 }
 
+// The port the link uses: the announced one, else the configured one; says which and why.
+std::string Arrows::resolvePort() {
+    if (!offers_) {
+        return "configured";
+    }
+    const std::string unreadable = offers_->unreadable();
+    if (!unreadable.empty()) {
+        return "configured, the announcements can't be read: " + unreadable;
+    }
+    const double end = upSec() + config_.offerWaitS;
+    do {
+        const uint16_t announced = offers_->offeredPort(kOfferSliceMs);
+        if (announced) {
+            usePort(announced);
+            return "announced by the cluster";
+        }
+    } while (upSec() < end && !quitting(this));
+    char why[64];
+    snprintf(why, sizeof(why), "configured, no announcement in %g s", config_.offerWaitS);
+    return why;
+}
+
+// Later connections, and the emergency cancel, go to this port.
+void Arrows::usePort(uint16_t port) {
+    port_ = port;
+    link_.setPort(port);
+    link_.armEmergencyCancel(graph_);
+}
+
 void Arrows::work() {
+    // The guidance service's port before anything is sent, the cancel of a killed run's arrow included.
+    const std::string portFrom = resolvePort();
+    const GuideSettings& s = config_.guide;
+    ELOG(kTag,
+         "cluster/HUD arrows %s; KOMBI %s:%u (%s) handle 0x%X, approach %g mi, bar %s, BMW-guidance yield %s, lanes "
+         "%s, in-place %d",
+         settingOn() ? "ON" : "off (kombi-off)", config_.clusterAddress.c_str(), static_cast<unsigned>(port_),
+         portFrom.c_str(), config_.handle, s.approachMiles, s.hideBar ? "hidden" : "factory", probe_ ? "on" : "off",
+         s.lanes ? "on" : "off", s.inPlace);
     // An arrow left up by a killed service (SIGKILL after Force Stop, or the head unit alone losing power): one cancel.
     if (access(config_.markerFile.c_str(), F_OK) == 0) {
         std::string why;
@@ -238,6 +348,14 @@ void Arrows::work() {
 }
 
 void Arrows::tick(double now) {
+    // The cluster announced another port (it restarted, or its first offer came late): the whole graph goes there.
+    const uint16_t announced = offers_ ? offers_->offeredPort(0) : 0;
+    if (announced && announced != port_) {
+        usePort(announced);
+        guide_.restartOnNewLink();
+        linkFailures_ = 0;
+        retryAt_ = 0;
+    }
     if (now - settingCheckedAt_ >= kSettingEveryS) {
         settingCheckedAt_ = now;
         const bool on = settingOn();
@@ -254,12 +372,21 @@ void Arrows::tick(double now) {
         return;
     }
 
+    // The messages are copied and read again only when one came in, not on every tick.
     pthread_mutex_lock(&mu_);
-    const NavInbox inbox = inbox_;
+    const bool newMessages = inbox_.revision() != inboxRevision_;
+    NavInbox inbox;
+    if (newMessages) {
+        inbox = inbox_;
+        inboxRevision_ = inbox_.revision();
+    }
     const double lastMessageAt = lastMessageAt_;
     const bool ended = sessionEnded_;
     sessionEnded_ = false;
     pthread_mutex_unlock(&mu_);
+    if (newMessages) {
+        guiding_ = inbox.guiding() && inbox.nextManeuver(next_);
+    }
 
     if (ended) {
         if (guide_.showing() || guide_.sentAny()) {
@@ -272,30 +399,39 @@ void Arrows::tick(double now) {
         markArrow(guide_.showing() || guide_.sentAny());
         return;
     }
+    // An F-series car: the cluster is on MOST, nobody answers at the Ethernet KOMBI's address (a try waits seconds).
+    if (!mostOwns_ && most_ && most_->fieldsReady() && !guide_.showing() && !guide_.sentAny()) {
+        mostOwns_ = true;
+        ELOG(kTag,
+             "the cluster's guidance fields answered over MOST: the Ethernet KOMBI %s is not tried again this run",
+             config_.clusterAddress.c_str());
+    }
+    if (mostOwns_) {
+        return;
+    }
     if (offUntilNextSession_ || now < retryAt_) {
         return;
     }
-    pthread_mutex_lock(&watchMu_);
-    const bool bmwGuiding = bmwGuiding_;
-    pthread_mutex_unlock(&watchMu_);
-    if (bmwGuiding) {
+    if (bmwGuiding()) {
         guide_.yieldToFactory();
         markArrow(false, true);
         return;
     }
-    Maneuver next;
     const Maneuver* shown = nullptr;
     const char* why = "guidance ended";
-    if (inbox.guiding() && inbox.nextManeuver(next)) {
+    if (guiding_) {
         if (now - lastMessageAt > config_.guide.staleS) {
             why = "navigation status frozen";
         } else {
-            shown = &next;
+            shown = &next_;
         }
     }
     guide_.step(shown, now, why);
     if (guide_.showing()) {
         linkFailures_ = 0;
+        if (most_) {
+            most_->setEthernetSeen();  // a G-series KOMBI: the MOST cluster is left alone
+        }
     }
     if (guide_.stopped() == Guide::kStoppedRefused) {
         ELOG(kTag,
@@ -307,11 +443,12 @@ void Arrows::tick(double now) {
         guide_.resumeAfterStop();
         if (++linkFailures_ >= kLinkTries) {
             ELOG(kTag, "no KOMBI at %s:%u after %d tries: arrows off until the next Android Auto session",
-                 config_.clusterAddress.c_str(), static_cast<unsigned>(config_.clusterPort), linkFailures_);
+                 config_.clusterAddress.c_str(), static_cast<unsigned>(port_), linkFailures_);
             offUntilNextSession_ = true;
         } else {
+            // From the end of the send: it may have waited seconds for the connection (now is the tick's start).
             ELOG(kTag, "KOMBI link failed: retrying in %.0f s", kRetryLinkS);
-            retryAt_ = now + kRetryLinkS;
+            retryAt_ = upSec() + kRetryLinkS;
         }
     }
     markArrow(guide_.showing() || guide_.sentAny());

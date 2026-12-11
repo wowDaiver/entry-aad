@@ -5,15 +5,24 @@
 // The phone's navigation messages (channel 10, from the session's nav-status callback) drive the guide
 // (kombi_guide.hpp), whose requests go from the head unit straight to the cluster (kombi_client.hpp), on the address,
 // service and instance handle seen on the car. A worker thread ticks every 0.25 s.
+//   - The port is the one the cluster announces for its guidance service (kombi_offer.hpp): waited for up to 10 s
+//     when the worker starts, then followed while it runs. Without an announcement, the configured port (30502, the
+//     G20's), as before.
 //   - On by default; the off file (written by the iDrive app's menu) turns the arrows off, checked once a second.
 //   - Cleared when the guidance stops for 8 s, the Android Auto session ends, the setting goes off, the service exits,
 //     or a fatal signal arrives (async-signal-safe cancel).
 //   - Fail closed: a request the cluster refuses stops the arrows until the next Android Auto session (a wrong car or a
 //     stale instance handle is refused at the first request). Five link failures in a row without an arrow do the
-//     same; otherwise the link is tried again 30 s later.
+//     same; otherwise the link is tried again 30 s after the failed send ended.
 //   - The BMW navigation wins: while it guides (the probe given to start(), a read-only D-Bus getter), the arrows stop
 //     writing without a cancel, and come back when it ends.
+//   - Except over the phone's own guidance: when the phone starts guiding, the watch stops the BMW guidance (the stop
+//     given to start(), bmw_guidance_stop.hpp), as iDrive stops it for CarPlay.
 //   - The marker file says an arrow may be up; it survives a SIGKILL, and the next start sends the cancel again.
+//   - The F-series cluster over MOST (kombi_most.hpp), once attached, is told when the Ethernet KOMBI took an arrow
+//     (it then stays alone) and whether the BMW navigation guides. Once its guidance fields answered, with nothing
+//     sent to the Ethernet KOMBI, the KOMBI is not tried again until the service exits: an F-series car has none,
+//     and each try waits seconds for an address nobody answers.
 #ifndef ENTRY_AAD_PLATFORM_KOMBI_NAV_HPP
 #define ENTRY_AAD_PLATFORM_KOMBI_NAV_HPP
 
@@ -23,9 +32,11 @@
 
 #include <string>
 
+#include "bmw_guidance_stop.hpp"
 #include "kombi_client.hpp"
 #include "kombi_graph.hpp"
 #include "kombi_guide.hpp"
+#include "kombi_offer.hpp"
 #include "kombi_phone.hpp"
 
 namespace evo {
@@ -34,24 +45,35 @@ namespace kombi {
 // Where the arrows go and where their files are; the defaults are the car's.
 struct ArrowsConfig {
     std::string clusterAddress;  // the KOMBI on the car's network
-    uint16_t clusterPort;        // its route-guidance service
+    uint16_t clusterPort;        // its route-guidance service when the cluster announces no port
+    double offerWaitS;           // how long the worker waits for the announced port when it starts
     uint32_t handle;             // the guidance instance, 0xC8 on every boot seen
     std::string offFile;         // present: the arrows are off
     std::string markerFile;      // present: an arrow may be up
+    double bmwStopCheckS;        // after a stop, how long the BMW navigation may still guide before the next one
     GuideSettings guide;
     ArrowsConfig();
 };
+
+class MostHud;
 
 class Arrows {
 public:
     // 1: the BMW navigation guides (the arrows give way), 0: it doesn't, -1: unknown (the arrows stay).
     using BmwProbe = int (*)();
+    // Stops the BMW guidance, on the watch's thread: true when the navigation answered, else why not.
+    using BmwStop = bool (*)(std::string* why);
 
     explicit Arrows(const ArrowsConfig& config = ArrowsConfig());
     ~Arrows();
 
-    // Starts the worker, idle while the setting is off. probe: null never gives way. Once, from main().
-    void start(BmwProbe probe = nullptr);
+    // The MOST cluster of the F-series cars, told what concerns it; before start().
+    void attachMost(MostHud* most) { most_ = most; }
+    // The cluster's announcements of its guidance port; before start(). Without them, the configured port.
+    void attachOffers(OfferSource* offers) { offers_ = offers; }
+    // Starts the worker, idle while the setting is off. probe: null never gives way. stop: null never stops the BMW
+    // guidance; without a probe it is never stopped either. Once, from main().
+    void start(BmwProbe probe = nullptr, BmwStop stop = nullptr);
     // Stops the threads and clears the arrow, one quick attempt. Safe to call twice.
     void stop();
 
@@ -64,6 +86,16 @@ public:
 
     // On unless the off file exists.
     bool settingOn() const;
+    // The BMW navigation guides, as the watch last read it (every 2 s): false when unknown, or without a probe. Any
+    // thread; the service also leaves the phone's navigation focus and iDrive's map key to iDrive meanwhile.
+    bool bmwGuiding();
+    // The phone starts guiding while the BMW navigation guides: the watch stops the BMW guidance, as iDrive stops it
+    // for CarPlay (bmw_guidance_stop.hpp: once, a second time if it still guides, never without a BMW guidance). Any
+    // thread, never blocks. False when it stays: no stop or no watch was given, or the
+    // navigation kept its guidance through the last stops.
+    bool stopBmwGuidance();
+    // True once after the BMW navigation kept its guidance through the stops: the phone is told so. Any thread.
+    bool takeBmwKept();
 
 private:
     class Output : public GuideOutput {
@@ -79,10 +111,14 @@ private:
     static void* workerMain(void* self);
     static void* watchMain(void* self);
     static bool quitting(void* self);
+    static bool watchWakes(void* self);  // quitting, or a stop of the BMW guidance wanted or due to be checked
     void work();
     void watchBmwGuidance();
+    void sendBmwStop();
     void tick(double now);
     void markArrow(bool up, bool force = false);
+    std::string resolvePort();
+    void usePort(uint16_t port);
 
     const ArrowsConfig config_;
     RouteGraph graph_;
@@ -102,18 +138,28 @@ private:
     pthread_t worker_;
 
     // The worker's own
+    unsigned inboxRevision_;  // of the inbox last read
+    bool guiding_;            // what it said: a guidance with a next maneuver,
+    Maneuver next_;           // this one
     bool enabled_;
     double settingCheckedAt_;
     bool offUntilNextSession_;  // the cluster refused a request, or never answered
     double retryAt_;
     int linkFailures_;
     bool marked_;
+    MostHud* most_;
+    bool mostOwns_;  // the MOST cluster's fields answered: the Ethernet KOMBI is not tried again this run
+    OfferSource* offers_;
+    uint16_t port_;  // where the link connects: announced, else configured
 
     // The BMW navigation watch, under watchMu_
     pthread_mutex_t watchMu_;
     bool bmwGuiding_;
     bool watching_;
     pthread_t watcher_;
+    BmwStop stop_;  // set while the watch runs with a stop
+    BmwGuidanceStop bmwStop_;
+    bool bmwKept_;  // the navigation kept its guidance through the stops, not taken yet
 };
 
 }  // namespace kombi

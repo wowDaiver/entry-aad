@@ -9,6 +9,8 @@
 #include <cstring>
 #include <string>
 
+#include "atomic_file.hpp"
+#include "evo_ap.hpp"
 #include "evo_log.hpp"
 #include "evo_spp_snapshot.hpp"
 #include "service_contract.hpp"
@@ -16,7 +18,7 @@
 
 namespace evo {
 
-ServiceApp::ServiceApp(uint16_t p, bool v, volatile sig_atomic_t* quit)
+ServiceApp::ServiceApp(uint16_t p, bool v, std::atomic<int>* quit)
     : knob(nullptr),
       server(p),
       port(p),
@@ -27,6 +29,10 @@ ServiceApp::ServiceApp(uint16_t p, bool v, volatile sig_atomic_t* quit)
       ready(false),
       tcpPreparing(false),
       reverse(false),
+      parkAssist(false),
+      inCall(false),
+      awaitShow(false),
+      asking(false),
       pendingFocus(0),
       sppLinks(0),
       tcpLinks(0),
@@ -34,6 +40,9 @@ ServiceApp::ServiceApp(uint16_t p, bool v, volatile sig_atomic_t* quit)
       videoFrames(0),
       wppReply(false),
       wppAccepted(false),
+      projectionOverUsb(false),
+      lostWireless(0),
+      htRebuilds(0),
       quit_(quit) {
     pthread_mutex_init(&mu, nullptr);
     pthread_mutex_init(&connectMu, nullptr);
@@ -62,6 +71,8 @@ void ServiceApp::markReady() {
 void ServiceApp::requestStop() {
     pthread_mutex_lock(&mu);
     stopping = true;
+    mediaPress.cancel();
+    unlink(contract::kMediaRecallFile);
     pthread_mutex_unlock(&mu);
 }
 
@@ -85,6 +96,40 @@ void ServiceApp::sppLinkOpened() {
     pthread_mutex_unlock(&mu);
 }
 
+// The hostapd commands of prepareAccessPoint ask it before each one.
+static bool stopAsked(void* app) {
+    return static_cast<ServiceApp*>(app)->stopRequested();
+}
+
+void ServiceApp::prepareAccessPoint() {
+    ELOG("ServiceApp", "car access point: %s", describeUapsdOffer(withdrawAccessPointUapsd(stopAsked, this)));
+}
+
+// A phone on 802.11n although it was taken off the beacon (#203): the beacon is rebuilt again, which disconnects it, so
+// that it joins and connects again. Twice in a row at most: then the session starts as it is.
+bool ServiceApp::phoneMustRejoin() {
+    const unsigned kMaxRebuilds = 2;
+    const int onHt = accessPointHtStations();
+    if (onHt <= 0) {
+        if (onHt == 0) {
+            htRebuilds = 0;
+        }
+        ELOG("ServiceApp", "car access point: %s",
+             onHt == 0 ? "no station on 802.11n" : "stations unreadable, 802.11n not checked");
+        return false;
+    }
+    if (htRebuilds >= kMaxRebuilds) {
+        ELOG("ServiceApp", "car access point: a station still on 802.11n after %u rebuilds, the session starts on it",
+             htRebuilds);
+        return false;
+    }
+    ++htRebuilds;
+    const UapsdOffer offer = withdrawAccessPointUapsd(stopAsked, this, true);
+    ELOG("ServiceApp", "car access point: a station on 802.11n (rebuild %u of %u): %s", htRebuilds, kMaxRebuilds,
+         describeUapsdOffer(offer));
+    return offer == UapsdOffer::kWithdrawn || offer == UapsdOffer::kRejoined || offer == UapsdOffer::kReloadUnanswered;
+}
+
 void ServiceApp::handshakeEnded(bool spoke, bool accepted) {
     pthread_mutex_lock(&mu);
     wppReply = wppReply || spoke;
@@ -92,12 +137,20 @@ void ServiceApp::handshakeEnded(bool spoke, bool accepted) {
     pthread_mutex_unlock(&mu);
 }
 
+unsigned ServiceApp::lostSessions() {
+    pthread_mutex_lock(&mu);
+    const unsigned v = lostWireless;
+    pthread_mutex_unlock(&mu);
+    return v;
+}
+
 ServiceApp::Turn ServiceApp::turn(bool service) {
     Turn t;
     pthread_mutex_lock(&mu);
     t.failed = wirelessDone;
     t.active = session.isActive();
-    t.onScreen = videoEnabled && t.active && focus && !reverse;  // what the iDrive app is told
+    t.onScreen = videoEnabled && t.active && focus && !reverse && !parkAssist;  // what the iDrive app is told
+    t.asks = t.active && asking && !focus;
     const uint32_t nowMs = monoMs();
     const PeekTiming::Picture picture = peek.turn(nowMs, t.onScreen);
     t.shown = picture.shown;
@@ -127,7 +180,7 @@ ServiceApp::Turn ServiceApp::turn(bool service) {
     return t;
 }
 
-bool ServiceApp::refreshAdvertisementIfIdle(bool service, SppSnapshotReader& reader) {
+bool ServiceApp::refreshAdvertisementIfIdle(bool service, SppSnapshotReader& reader, unsigned slot) {
     // Same lock order as connected(): a TCP session cannot start during an idle refresh.
     bool failed = false;
     pthread_mutex_lock(&connectMu);
@@ -135,7 +188,7 @@ bool ServiceApp::refreshAdvertisementIfIdle(bool service, SppSnapshotReader& rea
     bool idle = !tcpPreparing && !session.isActive() && (service || (!sppLinks && !tcpLinks));
     pthread_mutex_unlock(&mu);
     if (idle) {
-        failed = !refreshAdvertisement(bt, reader);
+        failed = !refreshAdvertisement(bt, reader, slot);
     }
     pthread_mutex_unlock(&connectMu);
     return !failed;
@@ -147,7 +200,16 @@ void ServiceApp::frame(uint32_t, const uint8_t* data, size_t len, uint64_t pts, 
         // Phone frames never wait for mu: the main loop holds it while LayerManagerControl runs (show/hide,
         // opacity), which would stall the picture.
         ++a->videoFrames;
-        a->video.postVideoFrame(data, len, pts);
+        const FrameFate fate = a->video.postVideoFrame(data, len, pts);
+        if (fate == FrameFate::kLost) {
+            a->session.postKeyframeRequest();  // the session decides whether and when to ask the phone
+        } else if (fate == FrameFate::kStalled) {
+            // Only a new decoder takes frames again, and the next connection starts one. The session ends as lost:
+            // over Wi-Fi the phone's Bluetooth link is then closed for a fresh start (wireless_loop.cpp), over USB
+            // the phone is asked again (usb_loop.cpp).
+            ELOG("ServiceApp", "decoder stalled: the session ends so that the phone comes back to a new decoder");
+            a->session.giveUp();
+        }
     }
 }
 
@@ -166,7 +228,9 @@ void ServiceApp::touchEvent(const aa::TouchEventOut& ev, void* user) {
 void ServiceApp::volumeEvent(unsigned steps, void* user) {
     ServiceApp* a = static_cast<ServiceApp*>(user);
     pthread_mutex_lock(&a->mu);
-    const bool start = a->peek.volumeKey(monoMs(), a->pill.ready());
+    const uint32_t now = monoMs();
+    a->volume.volumeKey(now);
+    const bool start = a->peek.volumeKey(now, a->pill.ready());
     const bool refused = a->peek.dimRefused();
     pthread_mutex_unlock(&a->mu);
     if (start) {
@@ -175,29 +239,60 @@ void ServiceApp::volumeEvent(unsigned steps, void* user) {
     }
 }
 
-// Volume level from the car (vMOST thread): the pill over Android Auto, which stays opaque.
+// Volume level from the car (vMOST thread): the pill over Android Auto, which stays opaque. Only a change, or a level
+// right after a volume key, shows; another source's level only during a call, as the call's volume (volume_state.hpp).
 void ServiceApp::volumeLevel(const VolumeLevel& level, void* user) {
     ServiceApp* a = static_cast<ServiceApp*>(user);
     pthread_mutex_lock(&a->mu);
     const bool first = !a->peek.levelSeen();
     const bool ready = a->pill.ready();
-    if (a->peek.volumeLevel(ready)) {
-        a->pill.show(level.value, level.min, level.max);  // only takes the pill's own short lock
+    const VolumeState::Shown shown = a->volume.level(level, monoMs());
+    if (shown.show && a->peek.volumeLevel(ready)) {
+        a->pill.show(shown.level.value, shown.level.min, shown.level.max);  // only takes the pill's own short lock
     }
+    const bool seen = a->peek.levelSeen();
     pthread_mutex_unlock(&a->mu);
-    if (first) {
+    if (first && seen) {
         ELOG("ServiceApp", "volume level received from the car: pill %s", ready ? "on" : "unavailable");
     }
 }
 
-// Hard key iDrive acts on (MENU, MEDIA, NAV, MAP, COM; not forwarded to the phone): the picture steps aside at
-// once, so the result does not depend on timing (observed on the car otherwise: iDrive sometimes came back,
-// sometimes not). If iDrive stays on the blank Android Auto page the iDrive app opens its main menu. The Android
-// Auto row brings the phone back.
+// The audio knob pressed (vMOST thread): iDrive mutes or unmutes, the pill shows the speaker crossed out or not.
+void ServiceApp::audioButton(void* user) {
+    ServiceApp* a = static_cast<ServiceApp*>(user);
+    pthread_mutex_lock(&a->mu);
+    const VolumeState::Shown shown = a->volume.audioButton(monoMs());
+    if (shown.show && a->peek.volumeLevel(a->pill.ready())) {
+        a->pill.show(shown.level.value, shown.level.min, shown.level.max);
+    }
+    const bool muted = a->volume.muted();
+    pthread_mutex_unlock(&a->mu);
+    a->carAudio.audioButton();  // outside mu: CarAudio takes its own lock only
+    ELOG("ServiceApp", "audio knob: %s, as iDrive", muted ? "muted" : "sound back");
+}
+
+// Hard key iDrive acts on (MENU and OPTION, COM during a call, the map key while the BMW navigation guides; not
+// forwarded to the phone): the picture steps aside at once, so the result does not depend on timing (observed on the
+// car otherwise: iDrive sometimes came back, sometimes not). If iDrive stays on the blank Android Auto page the iDrive
+// app opens its main menu. The Android Auto row brings the phone back.
+// A key file for the iDrive app: one line, renamed into place so it is never read half written; its time is the
+// file's own.
+static void writeKeyFile(const char* path, const char* word, const char* name) {
+    char line[96];
+    const int n = snprintf(line, sizeof(line), "%s %s\n", word, name);
+    if (n > 0 && n < static_cast<int>(sizeof(line))) {
+        writeAtomicFile(path, line, static_cast<size_t>(n), 0644);
+    }
+}
+
 void ServiceApp::hardKey(const char* name, void* user) {
+    // Every key left to iDrive, whatever it does next: the iDrive app tells iDrive leaving its blank state for a key
+    // from iDrive raising one of its screens by itself (its radio page, when the tuner follows the station, #138).
+    writeKeyFile(contract::kHardKeyFile, "hardkey", name);
     // OPTION opens the Android Auto menu of the iDrive app (Stop, start automatically): see the app's hold logic.
-    // NAV and MEDIA always go to Android Auto (appKey); COM reaches here only during a call.
-    static const char* const leave[] = {"MENU", "MAP", "COM", "OPTIONS"};
+    // MEDIA always goes to Android Auto (appKey); COM reaches here only during a call, and MAP or NAV only as iDrive's
+    // map key while the BMW navigation guides (EvoKnob::setMapToIdrive): iDrive opens its map, as it leaves CarPlay.
+    static const char* const leave[] = {"MENU", "COM", "OPTIONS", "MAP", "NAV"};
     bool match = false;
     for (unsigned i = 0; i < sizeof(leave) / sizeof(leave[0]); ++i) {
         if (!strcmp(name, leave[i])) {
@@ -213,6 +308,9 @@ void ServiceApp::hardKey(const char* name, void* user) {
     if (was) {
         a->focus = false;
         a->pendingFocus = 2;
+        a->mediaPress.cancel();
+        unlink(contract::kMediaRecallFile);
+        unlink(contract::kAppKeyFile);  // a BACK just before: iDrive leaves for this key, not to be pulled back
     }
     pthread_mutex_unlock(&a->mu);
     if (was) {
@@ -230,31 +328,58 @@ void ServiceApp::knobEvent(const aa::CcsEvent& ev, void* user) {
     }
 }
 
-// NAV / MEDIA / COM / steering wheel phone opened an Android Auto app (evo_knob.cpp): Android Auto stays on screen.
-// iDrive also switched screens underneath; the iDrive app sees this file and puts iDrive back on its blank state.
+// NAV / MEDIA / COM / steering wheel phone opened an Android Auto app, or BACK / tilt left went to it (evo_knob.cpp):
+// Android Auto stays on screen. iDrive may also have switched screens underneath; the iDrive app sees this file and,
+// if iDrive left its blank state, puts it back.
 void ServiceApp::appKey(const char* name, void* user) {
     (void)user;
-    const std::string tmp = std::string(contract::kAppKeyFile) + ".tmp";
-    FILE* f = fopen(tmp.c_str(), "w");
-    if (f) {
-        fprintf(f, "appkey %s\n", name);
-        fclose(f);
-        rename(tmp.c_str(), contract::kAppKeyFile);
+    writeKeyFile(contract::kAppKeyFile, "appkey", name);
+    if (!strcmp(name, "BACK") || !strcmp(name, "TILT_LEFT")) {
+        // Every BACK goes through here: logged with the knob's own line only.
+        return;
     }
     ELOG("ServiceApp", "key %s: opened in Android Auto (as with CarPlay), iDrive brought back under Android Auto",
          name);
 }
 
-// Commands from the iDrive app (service mode): show, hide, drivemode, popup, gear, call, daynight, quit.
+void ServiceApp::mediaKey(unsigned state, void* user) {
+    ServiceApp* a = static_cast<ServiceApp*>(user);
+    pthread_mutex_lock(&a->mu);
+    const bool allowed = a->ready && a->videoEnabled && !a->asking && !*a->quit_ &&
+                         mediaRecallAllowed(a->session.isActive(), a->focus, a->stopping, a->inCall, a->reverse);
+    if (a->mediaPress.feed(state, monoMs(), allowed)) {
+        const bool written = writeMediaRecall(contract::kMediaRecallFile, static_cast<int>(getpid()), monoMs());
+        ELOG("ServiceApp", "double MEDIA: guarded iDrive recall request %s", written ? "written" : "FAILED");
+    }
+    pthread_mutex_unlock(&a->mu);
+}
+
+// Commands from the iDrive app (service mode): show, hide, await, drivemode, popup, gear, pdc, call, daynight, skip,
+// quit.
 void ServiceApp::command(const ControlCommand& c, void* user) {
     ServiceApp* a = static_cast<ServiceApp*>(user);
     pthread_mutex_lock(&a->mu);
+    if (c.verb == "show" || c.verb == "hide" || c.verb == "await" || c.verb == "quit" ||
+        (c.verb == "call" && (c.arg != 0) != a->inCall) || (c.verb == "gear" && (c.arg == 2) != a->reverse)) {
+        a->mediaPress.cancel();
+        unlink(contract::kMediaRecallFile);
+    }
     if (c.verb == "show") {
         a->focus = true;
+        a->asking = false;
         a->pendingFocus = 1;
     } else if (c.verb == "hide") {
         a->focus = false;
+        a->asking = false;
         a->pendingFocus = 2;
+    } else if (c.verb == "await") {
+        // iDrive performs no screen request of an app while one of its own windows is on top, and the knob acts on
+        // whatever iDrive shows under Android Auto. So the app first brings iDrive to its blank page, then says
+        // "show": until then a phone that connects is served, its picture kept aside.
+        if (!a->awaitShow) {
+            ELOG("ServiceApp", "a phone that connects now waits aside for the iDrive app's \"show\"");
+        }
+        a->awaitShow = true;
     } else if (c.verb == "drivemode") {
         // Sent by the iDrive app only for a real change between two valid modes.
         if (a->peek.driveMode(monoMs())) {
@@ -271,10 +396,26 @@ void ServiceApp::command(const ControlCommand& c, void* user) {
     } else if (c.verb == "gear") {
         const bool r = c.arg == 2;  // CDS driving.gear reverse (2 = reverse), logged by the app
         if (r != a->reverse) {
-            ELOG("ServiceApp", "reverse gear %s: AA picture %s", r ? "engaged" : "left", r ? "hidden" : "back");
+            // Either one keeps the picture hidden: the log said "back" while park assist still hid it (#88).
+            ELOG("ServiceApp", "reverse gear %s: AA picture %s", r ? "engaged" : "left",
+                 r               ? "hidden"
+                 : a->parkAssist ? "still hidden by park assist"
+                                 : "back");
         }
         a->reverse = r;
+    } else if (c.verb == "pdc") {
+        // The iDrive app decides: park assist on, and the driver has not chosen Android Auto over it.
+        const bool owns = c.arg != 0;
+        if (owns != a->parkAssist) {
+            ELOG("ServiceApp", "park assist %s: AA picture %s", owns ? "on" : "off",
+                 owns         ? "hidden"
+                 : a->reverse ? "still hidden by the reverse gear"
+                              : "back");
+        }
+        a->parkAssist = owns;
     } else if (c.verb == "call") {  // iDrive app (CDS communication.callStatus): phone keys go to iDrive's call screen
+        a->inCall = c.arg != 0;
+        a->volume.call(a->inCall);  // during a call the pill shows the call's volume (volume_state.hpp)
         if (a->knob) {
             a->knob->setPhoneToIdrive(c.arg != 0);
         }
@@ -282,8 +423,17 @@ void ServiceApp::command(const ControlCommand& c, void* user) {
              c.arg ? "left to iDrive" : "to Android Auto");
     }
     pthread_mutex_unlock(&a->mu);
+    if (c.verb == "call") {
+        a->carAudio.callChanged(c.arg != 0);  // outside mu: CarAudio takes its own lock only; no speech route in a call
+    }
     if (c.verb == "daynight") {
         a->applyDayNight(c.arg, "iDrive app");
+    }
+    if (c.verb == "skip" && a->knob) {  // outside mu: the knob's gate has its own lock
+        a->knob->idriveSkip(c.arg == kSkipNext);
+    }
+    if (c.verb == "voice" && a->knob) {  // likewise
+        a->knob->voiceKey();
     }
     if (c.verb == "quit") {
         *a->quit_ = 1;
@@ -299,17 +449,32 @@ void ServiceApp::applyDayNight(int v, const char* src) {
          v == 2 ? "dark" : "light");
 }
 
+// The phone asks for the screen (projected) or gives it back to the car (native, its "exit to car" icon). A phone that
+// waits aside for the iDrive app's "show" asks for the screen as soon as its video starts: it goes on waiting, and the
+// app's "show" gives it the screen once iDrive is on the app's blank page. Shown by the phone's request instead,
+// Android Auto came up over whatever iDrive showed, which may refuse the blank page (iDrive's touch then stayed on
+// under it, #266), and the wait was never over: the next hard key left it waiting, and the app brought it back 2 s
+// later (#203).
 void ServiceApp::videoFocus(bool projected, uint32_t reason, void* user) {
     ServiceApp* a = static_cast<ServiceApp*>(user);
     pthread_mutex_lock(&a->mu);
-    a->focus = projected;
+    const bool focus = projected && !a->asking;
+    if (a->focus != focus) {
+        a->mediaPress.cancel();
+        unlink(contract::kMediaRecallFile);
+    }
+    a->focus = focus;
+    const bool kept = projected && !focus;
     pthread_mutex_unlock(&a->mu);
-    ELOG("ServiceApp", "video focus=%s reason=%u", projected ? "AA" : "BMW", reason);
+    ELOG("ServiceApp", "video focus=%s reason=%u%s", projected ? "AA" : "BMW", reason,
+         kept ? " (kept aside for the iDrive app's \"show\")" : "");
 }
 
 // Phone opened/closed the car mic (Assistant). Session thread: non-blocking.
 void ServiceApp::micRequest(bool open, void* user) {
-    static_cast<ServiceApp*>(user)->mic.request(open);
+    ServiceApp* a = static_cast<ServiceApp*>(user);
+    a->mic.request(open);
+    a->carAudio.microphone(open);  // its voice for the speech route: only a session with the box's sinks uses it
     ELOG("ServiceApp", "phone: microphone %s", open ? "open" : "closed");
 }
 
@@ -321,18 +486,44 @@ void ServiceApp::micData(const uint8_t* pcm, size_t len, void* user) {
 void ServiceApp::navStatus(uint16_t msgId, const uint8_t* body, size_t len, void* user) {
     ServiceApp* a = static_cast<ServiceApp*>(user);
     evo::kombi::Arrows::onNavStatus(msgId, body, len, &a->kombi);
+    evo::kombi::MostHud::onNavStatus(msgId, body, len, &a->kombiMost);  // F-series cluster over MOST
+}
+
+// The phone starts guiding while the BMW navigation guides (session thread, never blocks): the BMW guidance is stopped
+// for it by the arrows' watch, as iDrive stops it for CarPlay, unless the bmw-guidance-keep file is there.
+bool ServiceApp::bmwGuidanceStop(void* user) {
+    return static_cast<ServiceApp*>(user)->kombi.stopBmwGuidance();
+}
+
+void ServiceApp::audioLoss(void* user) {
+    static_cast<ServiceApp*>(user)->session.postAudioLoss();
+}
+
+void ServiceApp::mediaMetadata(const aa::MediaMetadata& m, void* user) {
+    static_cast<ServiceApp*>(user)->carPlaySource.setTrack(m);  // shown while the music is on the route
 }
 
 void ServiceApp::ended(void* user) {
     ServiceApp* a = static_cast<ServiceApp*>(user);
     // No stop()/join here: this callback runs on the AA session thread.
     a->mic.request(false);
+    a->carAudio.sessionEnded();       // what the car gave the phone's sound is given back
+    a->carPlaySource.sessionEnded();  // CARPLAY's own track details back, if ours were shown
     a->kombi.onSessionEnded();
+    a->kombiMost.onSessionEnded();
+    const bool goodbye = a->session.phoneSaidGoodbye();
     pthread_mutex_lock(&a->mu);
     a->focus = false;
+    a->asking = false;
+    a->mediaPress.cancel();
+    unlink(contract::kMediaRecallFile);
+    const bool lost = !goodbye && !a->projectionOverUsb;
+    if (lost) {
+        ++a->lostWireless;
+    }
     pthread_mutex_unlock(&a->mu);
     a->server.notifySessionEnded();
-    ELOG("ServiceApp", "session ended");
+    ELOG("ServiceApp", "session ended%s", goodbye ? " (the phone said goodbye)" : lost ? " (lost)" : "");
 }
 
 void ServiceApp::connected(int fd, void* user) {
@@ -362,10 +553,25 @@ void ServiceApp::startProjection(int fd, bool overUsb) {
     }
     pthread_mutex_lock(&a->mu);
     ++(overUsb ? a->usbLinks : a->tcpLinks);
+    a->projectionOverUsb = overUsb;
     a->tcpPreparing = true;
+    a->mediaPress.cancel();
+    unlink(contract::kMediaRecallFile);
     pthread_mutex_unlock(&a->mu);
     ELOG("ServiceApp", "phone %s connection received; preparing the video and the AA session", overUsb ? "USB" : "TCP");
     a->session.stop();  // join callbacks before destroying/reinitializing video buffers
+    if (!overUsb && a->phoneMustRejoin()) {
+        close(fd);
+        a->server.notifySessionEnded();
+        pthread_mutex_lock(&a->mu);
+        a->tcpPreparing = false;
+        // Not a session lost without ByeBye, but counted with them on purpose: the wireless loop then drops the
+        // Bluetooth link the phone kept, and the phone starts again with the rebuilt beacon.
+        ++a->lostWireless;
+        pthread_mutex_unlock(&a->mu);
+        pthread_mutex_unlock(&a->connectMu);
+        return;
+    }
     bool videoOk = true;
     if (a->videoEnabled) {
         pthread_mutex_lock(&a->videoMu);
@@ -382,8 +588,13 @@ void ServiceApp::startProjection(int fd, bool overUsb) {
         pthread_mutex_unlock(&a->connectMu);
         return;
     }
-    a->focus = true;
+    a->focus = !a->awaitShow;
+    a->asking = a->awaitShow;
+    const bool aside = a->asking;
     pthread_mutex_unlock(&a->mu);
+    if (aside) {
+        ELOG("ServiceApp", "Android Auto starts aside: the iDrive app shows it once iDrive is on its page");
+    }
     if (!overUsb) {
         a->wifiLink.connected(fd);  // before the session owns fd
     }

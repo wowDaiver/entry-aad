@@ -23,7 +23,9 @@
 namespace evo {
 namespace kombi {
 
-enum SendOutcome { kSent = 0, kLinkDown = 1, kRefused = 2 };
+// kLinkDown: the connection failed once a request had gone out on it. kUnreachable: no connection could be made, so
+// nothing was written (no KOMBI on the Ethernet, as in an F-series car).
+enum SendOutcome { kSent = 0, kLinkDown = 1, kRefused = 2, kUnreachable = 3 };
 
 class ClusterLink {
 public:
@@ -43,6 +45,9 @@ public:
 
     void disconnect();
     void setTimeoutMs(int ms) { timeoutMs_ = ms; }
+    // Another port for the next connections (the cluster announced it); the shared connection closes.
+    void setPort(uint16_t port);
+    uint16_t port() const { return port_; }
 
     // Writes the bytes emergencyCancel() sends; once the graph is known, never at the same time as itself.
     void armEmergencyCancel(const RouteGraph& graph);

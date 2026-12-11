@@ -9,8 +9,15 @@
 //                     signals BtApplSppSetUuidCfm(y instance, y status), BtApplSppDataInd(y instance, q length, ay
 //                     data), BtApplSppDataCfm(y instance, y status), BtApplSppSendInd(y instance),
 //                     BtApplSppDataSendFcInd(y, y)
-//   org.alps.evo.DM:  signals BtApplDeviceConnectInd(y status, ay address, t function, y instance)
+//   org.alps.evo.DM:  BtApplDeviceConnectReq(ay address, t function, y instance)
+//                     BtApplDeviceDisconnectReq(t function, y instance)
+//                     signals BtApplDeviceConnectInd(y status, ay address, t function, y instance)
 //                     BtApplDeviceDisconnectInd(y status, ay address, y reason, t function, y instance)
+//                     BtApplDeviceConnectCfm(y status): the request taken or refused; its result comes in ConnectInd
+//   Functions: 1 SPP (on its instance), 2 calls (hands-free), 4 audio (streaming), 32 phonebook, 1024 messages; the
+//   last four on instance 0. Disconnection reasons (btmbt): 1 the car, 2 the other side, 3 exception, 4 link loss.
+//   ConnectReq's argument types are those the Alps tool evo_genivi_converter (built with its debug information) sends
+//   it with: 6-byte array, uint64, byte, as the ConnectInd it registers.
 //   SetUuid data (as btmbt's CDBUSBluetoothSender::sendSPPBtApplSppSetUuidReq builds it):
 //     [type][initiator UUID][type][UUID of the local SDP record], type 1/2/3 = 16/32/128-bit UUID
 //   No virtual serial port: the kernel has no evo_bvd (bvd_tty), so the data goes through D-Bus.
@@ -35,6 +42,18 @@ static const char* const kAaUuid = "4de17a00-52cb-11e6-bdf4-0800200c9a66";
 bool parseUuid128(const char* s, uint8_t out[16]);
 // BtApplSppSetUuidReq payload: [3][initiator uuid][3][record uuid] (34 bytes for two 128-bit UUIDs).
 std::vector<uint8_t> buildSetUuidPayload(const uint8_t initUuid[16], const uint8_t recUuid[16]);
+// Whether BtApplReadConfigurationReq answers with this slot's own value. The Alps stack keeps one copy of each SPP
+// setting per slot (id + 0x50 * slot, libevo_btappl.so configuration table) and gen_SetConfig writes that copy, but
+// gen_GetConfig adds the offset for slot 1 only: slots 2 to 5 are answered with slot 0's value (seen on the car: the
+// interface of slot 5 written to 1 read back as 0). There a write is confirmed by its own status, never read back.
+inline bool slotConfigurationReadable(unsigned slot) {
+    return slot <= 1;
+}
+
+// Queries the system D-Bus daemon for the UID owning org.alps.evolution (read-only). Returns >= 0 on success, -1 if
+// unavailable. On EntryNav2, evo_genivi_bt owns org.alps.evolution on D-Bus while its sibling evo_hli_socket maps
+// libevo_btappl.so under the same service user (btmbt); authenticating the UID pins SppSnapshotReader to that user.
+int queryAlpsServiceUid();
 
 class AlpsSppLink {
 public:
@@ -52,14 +71,22 @@ public:
     int registerUuid(const char* uuid, int timeoutMs);
     // Exact, validated UUID pair for restoration (16/32/128-bit UUIDs).
     int registerUuidPayload(const std::vector<uint8_t>& payload, int timeoutMs);
+    // Writes 0x6203, then reads it back where the stack can (slotConfigurationReadable).
     bool setDataInterface(uint8_t value, int timeoutMs);
     // Only this SPP instance (function=1); never disconnect all BMW profiles.
     bool requestSppDisconnect();
+    // While a wireless session runs, asks the stack to connect again the calls or audio of the phone (the device whose
+    // Android Auto link opened) that dropped on their own: BtApplDeviceConnectReq(its address, function, 0), when
+    // PhoneAudioRecall says (phone_audio_recall.hpp). Called on every turn of the wireless loop, with whether a session
+    // runs and the monotonic time in ms. Nothing in monitor mode.
+    void keepPhoneAudio(bool sessionRunning, uint32_t nowMs);
 
     // Waits for the phone to open the link (DeviceConnectInd or first DataInd on our instance).
     // Returns a fd (read/write of a transparent byte stream), or -1 after timeoutMs.
     // The fd is borrowed: do not close() it; closeLink() closes it once I/O has ended.
-    // A disconnection reads as EOF; the fd is never recycled under the reader.
+    // A disconnection reads as EOF; the fd is never recycled under the reader. A connection that comes while the
+    // previous link is still held (not closed yet, or its last bytes not read) opens once that link is closed, with
+    // what the phone sent meanwhile.
     int waitLink(int timeoutMs);
     void closeLink();
     void interruptLink();  // wakes the reader (EOF) without closing its fd; then join, then closeLink/stop
@@ -74,7 +101,8 @@ public:
     std::string introspect(const char* path);
 
     // Checks that configuration 0x6203 == 1. Writes it only when allowWrite is set, waits for the confirmation,
-    // then reads the configuration back. Refused in monitor mode.
+    // then reads the configuration back. Refused in monitor mode. On a slot the stack cannot read back
+    // (slotConfigurationReadable), it is written to 1 and the write's confirmation is the proof.
     bool ensureDataInterface(bool allowWrite, int timeoutMs);
 
     bool running();

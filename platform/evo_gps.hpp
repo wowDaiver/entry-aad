@@ -5,8 +5,10 @@
 // Record layouts as this car's libgnsssv.so.1.0.0 writes them. Read-only: no registration, semaphore or network write.
 #ifndef ENTRY_AAD_PLATFORM_EVO_GPS_HPP
 #define ENTRY_AAD_PLATFORM_EVO_GPS_HPP
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -18,7 +20,9 @@
 
 #include "car_location.hpp"
 #include "evo_log.hpp"
+#include "nav_coding.hpp"
 #include "service_contract.hpp"
+#include "wheel_speed.hpp"
 
 namespace evo {
 // Where the GNSS ring is read: the car's shared memory. Tests point it at a fixture (setCarGpsSourceForTest).
@@ -45,7 +49,61 @@ inline bool gpsLayout(size_t n) {
 }
 inline bool carGpsPresent() {
     struct stat s;
-    return !phoneGpsChosen() && stat(carGpsSource(), &s) == 0 && gpsLayout(s.st_size);
+    return !phoneGpsChosen() && stat(carGpsSource(), &s) == 0 && S_ISREG(s.st_mode) &&
+           gpsLayout(static_cast<size_t>(s.st_size));
+}
+// The navigation variant the iDrive app read in the car's coding (nav_coding.hpp), or -1 without its file (an older
+// app, a coding it could not read). Tests point it elsewhere.
+inline std::string& navigationFilePath() {
+    static std::string path(contract::kNavigationFile);
+    return path;
+}
+inline int codedNavigationVariant() {
+    FILE* f = fopen(navigationFilePath().c_str(), "re");
+    char line[8] = {0};
+    int variant = -1;
+    if (f && fgets(line, sizeof(line), f) && !aa::parseNavigationVariant(line, variant)) {
+        variant = -1;
+    }
+    if (f) {
+        fclose(f);
+    }
+    return variant;
+}
+// What the line says of it, for the service's log and aa-supervisor --compat.
+inline std::string navigationText(int variant) {
+    char text[160];
+    if (variant < 0) {
+        snprintf(text, sizeof(text), "factory navigation not read");
+    } else if (aa::factoryNavigation(variant)) {
+        snprintf(text, sizeof(text), "BMW factory navigation (coding variant %d)", variant);
+    } else {
+        snprintf(text, sizeof(text),
+                 "no BMW factory navigation (coding variant %d): if the position drifts, tick Use the phone's GPS",
+                 variant);
+    }
+    return text;
+}
+inline bool preadFull(int fd, uint8_t* dst, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+        const ssize_t n = pread(fd, dst + done, len - done, static_cast<off_t>(done));
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            return false;
+        }
+        done += static_cast<size_t>(n);
+    }
+    return true;
+}
+// Android Auto 17.9 stops using the speed of the car's fixes for the rest of the session once one says 70 m/s or more
+// (found in its location code by Supra-iDrive6-Android-Auto, c2ad815). Every speed sent stays below it, once rounded
+// to the mm/s it goes in; a faster one is left out, never clamped.
+const double kGpsSpeedLimitMps = 70;
+inline bool gpsSpeedSendable(double speed) {
+    return speed >= 0 && speed < kGpsSpeedLimitMps - 0.0005;  // 69.9996 would go as 70000 mm/s
 }
 inline uint32_t gpsU32(const uint8_t* p) {
     uint32_t n;
@@ -116,7 +174,7 @@ inline aa::CarLocation decodeGpsRecord(const std::vector<uint8_t>& r, uint64_t n
         memcpy(&heading, &r[32 + 16], 4);
         const uint32_t courseFlags =
             gpsU32(&r[32 + 20]);  // CarPlay cbCourse/RMC: bit 0 speed (m/s), bit 2 heading (degrees)
-        if ((courseFlags & 1) && isfinite(speed) && speed >= 0 && speed <= 150) {
+        if ((courseFlags & 1) && isfinite(speed) && gpsSpeedSendable(speed)) {
             p.hasSpeed = true;
             p.speedMps = speed;
             if ((courseFlags & 4) && isfinite(heading) && heading >= 0 && heading < 360 && speed >= 0.5f) {
@@ -147,7 +205,7 @@ inline aa::CarLocation decodeGpsRecord(const std::vector<uint8_t>& r, uint64_t n
     memcpy(&course, &r[44], 2);
     int32_t altitude;
     memcpy(&altitude, &r[20], 4);
-    if (speed <= 150) {
+    if (gpsSpeedSendable(speed)) {
         p.hasSpeed = true;
         p.speedMps = speed;
         if (speed >= 0.5 && course < 36000) {
@@ -161,7 +219,8 @@ inline aa::CarLocation decodeGpsRecord(const std::vector<uint8_t>& r, uint64_t n
     }
     return p;
 }
-// Fallback when the receiver gives no valid speed: two consecutive fixes. Coarse: the poll time is the only clock here.
+// Fallback when the receiver gives no valid speed: two consecutive fixes. Coarse: the poll time is the only clock here,
+// so a fix seen late makes a jump; one that would be too fast to send gives neither speed nor course.
 inline void gpsDerive(const aa::CarLocation& prev, aa::CarLocation& cur) {
     if (cur.hasSpeed || !prev.valid || cur.sampledMs < prev.sampledMs + 400) {
         return;
@@ -176,7 +235,7 @@ inline void gpsDerive(const aa::CarLocation& prev, aa::CarLocation& cur) {
         (cur.longitudeE6 - prev.longitudeE6) * metresPerE6 * cos(cur.latitudeE6 / 1000000.0 * M_PI / 180.0);
     const double d = sqrt(dx * dx + dy * dy);
     const double speed = d / dt;
-    if (speed > 150) {
+    if (!gpsSpeedSendable(speed)) {
         return;
     }
     cur.hasSpeed = true;
@@ -190,8 +249,62 @@ inline void gpsDerive(const aa::CarLocation& prev, aa::CarLocation& cur) {
         cur.bearingDeg = b;
     }
 }
+// The car's wheel speed on the fixes (wheel_speed.hpp), as BMW's CarPlay gives it to the iPhone with its position:
+// while it is fresh it is the speed sent, and at 0 the position is held where the car stopped (the last valid fix: its
+// position and altitude) with speed 0 and no heading, so that a receiver drifting at a standstill (#265) no longer
+// moves the car on the phone. A stale, invalid or missing speed changes nothing: the fix goes as the receiver gives
+// it, as before. A fix the receiver does not give is not made up either. One per feed, on the main loop.
+class StandstillHold {
+public:
+    StandstillHold() : held_(false), latitudeE6_(0), longitudeE6_(0), hasAltitude_(false), altitudeM_(0) {}
+    bool holding() const { return held_; }  // the car stands still and its position is held
+    aa::CarLocation apply(const aa::CarLocation& fix, const WheelSpeed& wheel, uint32_t nowMs) {
+        if (!wheel.fresh(nowMs)) {
+            held_ = false;
+            return fix;
+        }
+        if (wheel.raw != 0) {
+            held_ = false;
+            if (!fix.valid) {
+                return fix;
+            }
+            aa::CarLocation moving = fix;
+            const double speed = wheel.mps();
+            moving.hasSpeed = gpsSpeedSendable(speed);  // a faster one is left out, never clamped
+            moving.speedMps = moving.hasSpeed ? speed : 0;
+            moving.hasBearing = moving.hasBearing && moving.hasSpeed;
+            return moving;
+        }
+        if (!fix.valid) {
+            return fix;  // nothing to send now; where the car stopped is kept for the next fix
+        }
+        if (!held_) {
+            held_ = true;
+            latitudeE6_ = fix.latitudeE6;
+            longitudeE6_ = fix.longitudeE6;
+            hasAltitude_ = fix.hasAltitude;
+            altitudeM_ = fix.altitudeM;
+        }
+        aa::CarLocation stopped = fix;  // its time, accuracy and date: each new fix still goes, at its pace
+        stopped.latitudeE6 = latitudeE6_;
+        stopped.longitudeE6 = longitudeE6_;
+        stopped.hasAltitude = hasAltitude_;
+        stopped.altitudeM = altitudeM_;
+        stopped.hasSpeed = true;
+        stopped.speedMps = 0;
+        stopped.hasBearing = false;
+        return stopped;
+    }
+
+private:
+    bool held_;
+    int32_t latitudeE6_, longitudeE6_;
+    bool hasAltitude_;
+    double altitudeM_;
+};
 class CarGpsReader {
     std::vector<uint8_t> previous_;
+    std::vector<uint8_t> bufA_, bufB_;
     aa::CarLocation latest_;
     uint64_t lastPoll_;
     size_t layout_;
@@ -209,24 +322,24 @@ public:
         }
         if (!lastPoll_ || now - lastPoll_ >= 100) {  // the main loop's pace: a 1 Hz fix is seen within ~100 ms
             lastPoll_ = now;
-            int fd = open(carGpsSource(), O_RDONLY | O_CLOEXEC);
+            int fd = open(carGpsSource(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
             struct stat s;
-            bool ok = fd >= 0 && fstat(fd, &s) == 0 && gpsLayout(s.st_size);
-            std::vector<uint8_t> a, b;
+            bool ok = fd >= 0 && fstat(fd, &s) == 0 && S_ISREG(s.st_mode) && gpsLayout(static_cast<size_t>(s.st_size));
             if (ok) {
-                a.resize(s.st_size);
-                b.resize(s.st_size);
-                ok = pread(fd, &a[0], a.size(), 0) == static_cast<ssize_t>(a.size()) &&
-                     pread(fd, &b[0], b.size(), 0) == static_cast<ssize_t>(b.size());
+                const size_t sz = static_cast<size_t>(s.st_size);
+                bufA_.resize(sz);
+                bufB_.resize(sz);
+                ok = preadFull(fd, &bufA_[0], sz) && preadFull(fd, &bufB_[0], sz);
             }
             if (fd >= 0) {
                 close(fd);
             }
             if (ok) {
-                const std::vector<uint8_t> ra = gpsRecord(&a[0], a.size()), rb = gpsRecord(&b[0], b.size());
+                const std::vector<uint8_t> ra = gpsRecord(&bufA_[0], bufA_.size()),
+                                           rb = gpsRecord(&bufB_[0], bufB_.size());
                 // Consistent double read; no fresh timestamp for cached data or the first observation.
-                if (gpsU32(&a[0]) == gpsU32(&b[0]) && ra == rb && !rb.empty()) {
-                    if (layout_ == b.size() && !previous_.empty() && rb != previous_) {
+                if (gpsU32(&bufA_[0]) == gpsU32(&bufB_[0]) && ra == rb && !rb.empty()) {
+                    if (layout_ == bufB_.size() && !previous_.empty() && rb != previous_) {
                         const aa::CarLocation before = latest_;
                         latest_ = decodeGpsRecord(rb, now);
                         if (latest_.valid) {
@@ -238,11 +351,11 @@ public:
                             latest_.utcSeconds = t > 1600000000 ? static_cast<uint64_t>(t) : 0;
                         }
                     }
-                    if (layout_ != b.size()) {
+                    if (layout_ != bufB_.size()) {
                         latest_ = aa::CarLocation();
                     }
                     previous_ = rb;
-                    layout_ = b.size();
+                    layout_ = bufB_.size();
                 }
             } else {
                 previous_.clear();
@@ -257,35 +370,65 @@ public:
         return p;
     }
 };
-// The car's fix for the phone, one call per main-loop turn: a log line when the fix comes or goes, and every 30 s while
-// it is valid.
+// The car's fix for the phone, one call per main-loop turn, with the car's wheel speed (StandstillHold): a log line
+// when the fix comes or goes, and every 30 s while it is valid; with the logs kept, a line when the wheel speed starts
+// or stops counting, and when the car stops or moves on (200 at most).
 class CarGpsFeed {
 public:
-    CarGpsFeed() : valid_(false), lastLogMs_(0) {}
-    // Once, at start: whether the car's GNSS ring is there.
-    void logSource() const {
-        ELOG("GPS", "car GNSS source (BMW navigation, CarPlay): %s, read only",
-             carGpsPresent() ? "present" : "missing or turned off");
+    CarGpsFeed() : valid_(false), lastLogMs_(0), keepLogs_(false), wheel_(kNoWheel), wheelLines_(0) {}
+    void keepLogs(bool on) { keepLogs_ = on; }
+    // Once, at start: whether the car's GNSS ring is there, and whether the car has BMW's factory navigation
+    // (codedNavigationVariant).
+    void logSource(int navigationVariant) const {
+        ELOG("GPS", "car GNSS source (BMW navigation, CarPlay): %s, read only; %s",
+             carGpsPresent() ? "present" : "missing or turned off", navigationText(navigationVariant).c_str());
     }
-    aa::CarLocation next(CarGpsReader& reader) {
-        const aa::CarLocation gps = reader.poll(aa::locationClockMs());
+    aa::CarLocation next(CarGpsReader& reader, const WheelSpeed& wheel = WheelSpeed()) {
+        const uint32_t now = monoMs();
+        const aa::CarLocation gps = hold_.apply(reader.poll(aa::locationClockMs()), wheel, now);
         if (gps.valid != valid_) {
             ELOG("GPS", "BMW fix %s", gps.valid ? "valid and fresh" : "unavailable or stale");
             valid_ = gps.valid;
         }
-        if (gps.valid && (!lastLogMs_ || monoMs() - lastLogMs_ >= 30000)) {
-            lastLogMs_ = monoMs();
+        noteWheel(wheel, now);
+        if (gps.valid && (!lastLogMs_ || now - lastLogMs_ >= 30000)) {
+            lastLogMs_ = now;
             ELOG("GPS", "layout %s: speed sent %.1f m/s (x3.6 = %.0f km/h), heading %.0f, altitude %.0f m (%s)",
                  reader.layoutName(), gps.hasSpeed ? gps.speedMps : -1.0, gps.hasSpeed ? gps.speedMps * 3.6 : -1.0,
                  gps.hasBearing ? gps.bearingDeg : -1.0, gps.hasAltitude ? gps.altitudeM : -1.0,
-                 gps.hasSpeed ? "speed sent" : "no speed");
+                 !gps.hasSpeed           ? "no speed"
+                 : hold_.holding()       ? "the car stands still: position held"
+                 : wheel_ == kWheelMoves ? "the car's wheel speed"
+                                         : "the receiver's speed");
         }
         return gps;
     }
 
 private:
+    enum WheelState { kNoWheel, kWheelMoves, kWheelStill };
+    void noteWheel(const WheelSpeed& wheel, uint32_t now) {
+        const WheelState state = !wheel.fresh(now) ? kNoWheel : wheel.raw ? kWheelMoves : kWheelStill;
+        if (state == wheel_) {
+            return;
+        }
+        wheel_ = state;
+        if (!keepLogs_ || ++wheelLines_ > 200) {
+            return;
+        }
+        if (state == kWheelStill) {
+            ELOG("GPS", "wheel speed 0: the position is held while the car stands still");
+        } else if (state == kWheelMoves) {
+            ELOG("GPS", "wheel speed %.1f km/h: sent with the receiver's position", wheel.kmh());
+        } else {
+            ELOG("GPS", "no wheel speed within %u ms: the receiver's speed, as without it", kWheelSpeedFreshMs);
+        }
+    }
     bool valid_;
     uint32_t lastLogMs_;
+    bool keepLogs_;
+    StandstillHold hold_;
+    WheelState wheel_;
+    unsigned wheelLines_;
 };
 }  // namespace evo
 
