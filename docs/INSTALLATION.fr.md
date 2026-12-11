@@ -20,7 +20,7 @@ voiture.
 - Un PC avec un client SSH : Windows 10 ou 11 (client OpenSSH intégré), Linux ou macOS.
 - Un **câble ENET** entre la prise OBD de la voiture et le PC. La carte réseau du PC reste en adressage automatique.
 - Le **mot de passe root** de l'unité. Il n'est pas fourni avec ce projet.
-- L'archive `entrynav2-android-auto-<version>-armhf.tar` d'une [version du fork](https://github.com/wowDaiver/entry-aad/releases),
+- L'archive `entrynav2-android-auto-<version>-armhf.tar` de la [version Android Auto 1.0.0-custom](https://github.com/wowDaiver/entry-aad/releases/tag/v1.0.0-custom),
   dont l'empreinte SHA-256 correspond au fichier `.sha256` publié à côté, ou fabriquée par `tools/package_release.py`
   ([compiler](../README.fr.md#compiler)). Jusqu'à la 0.12.0-rc.6, l'archive et son dossier s'appelaient
   `entry-aad-<version>` : pour ces versions, remplacer `entrynav2-android-auto` par `entry-aad` dans les commandes.
@@ -37,7 +37,7 @@ ancienne, suivre celle de l'archive (dans la 0.10.0, le superviseur s'appelle `e
 Depuis le PC, dans le dossier de l'archive :
 
 ```sh
-scp entrynav2-android-auto-1.0.1-custom-armhf.tar root@169.254.1.0:/tmp/
+scp entrynav2-android-auto-1.0.0-custom-armhf.tar root@169.254.1.0:/tmp/
 ssh root@169.254.1.0
 ```
 
@@ -49,7 +49,7 @@ encore écrit sur la mémoire flash.
 Rien n'est modifié pendant cette étape.
 
 ```sh
-V=1.0.1-custom
+V=1.0.0-custom
 cd /tmp && rm -rf entrynav2-android-auto-$V && tar -xf entrynav2-android-auto-$V-armhf.tar && cd entrynav2-android-auto-$V
 md5sum -c MD5SUMS
 head -n 1 /etc/version

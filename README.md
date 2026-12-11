@@ -32,15 +32,16 @@ English · [Français](README.fr.md)
   file enables it on the next Android Auto start. Other installations use the full route graph by default.
   [Compatibility and setup](docs/COMPATIBILITY.md#arrows-on-the-g01-cluster--software-146).
 - **Installation over ENET/SSH.** The fork's Android Auto package is unsigned. The iDrive USB updater requires the
-  upstream signature. [Android Auto 1.0.1-custom](https://github.com/wowDaiver/entry-aad/releases/tag/v1.0.1-custom).
+  upstream signature. [Android Auto 1.0.0-custom](https://github.com/wowDaiver/entry-aad/releases/tag/v1.0.0-custom).
 
 ## VehicleTelemetry
 
 VehicleTelemetry is a separately installed iDrive dashboard for EntryNav2 firmware `002_146_002`. It shows engine
 and gearbox temperatures, RPM, speed, engine load, torque and calculated power, battery charge, parking brake and
 recuperation. Its internal diagnostics worker reads supported DDE and EGS values without writing to either ECU.
-It can run alongside Android Auto and has its own GPL-3.0-or-later license.
-[VehicleTelemetry 1.0.1-telemetry](https://github.com/wowDaiver/entry-aad/releases/tag/v1.0.1-telemetry) ·
+The telemetry release is based on Android Auto `1.0.0-custom` and includes its navigation-arrow fix. VehicleTelemetry
+runs as a separate iDrive plugin and has its own GPL-3.0-or-later license.
+[VehicleTelemetry 1.0.0-telemetry](https://github.com/wowDaiver/entry-aad/releases/tag/v1.0.0-telemetry) ·
 [Source and compatibility](https://github.com/wowDaiver/entry-aad/tree/feat/vehicle-telemetry/development/vehicle-telemetry).
 
 The [package naming rules](docs/PACKAGE-NAMING.md) cover both releases.
@@ -106,7 +107,7 @@ switches the app off if iDrive crashes several times in a row after loading it.
 
 1. **Check your car.** It needs an EntryNav2 head unit, a 1280×480, 800×480 or 1440×540 screen, and the root
    password; see [Requirements](#requirements).
-2. **Download** the archive from [Fork releases](https://github.com/wowDaiver/entry-aad/releases).
+2. **Download** the [Android Auto 1.0.0-custom archive](https://github.com/wowDaiver/entry-aad/releases/tag/v1.0.0-custom).
 3. **Install once over SSH**, following the [installation guide](docs/INSTALLATION.md). Its step 2 checks the car
    without writing anything.
 4. **Start**: on iDrive, *Media*, *Android Auto*, *Start Android Auto*, then accept the car on the phone.
@@ -157,7 +158,7 @@ the most.
 Installation is a short manual procedure over SSH, described step by step in
 [docs/INSTALLATION.md](docs/INSTALLATION.md) ([French](docs/INSTALLATION.fr.md)):
 
-1. Download `entrynav2-android-auto-<version>-armhf.tar` from [Fork releases](https://github.com/wowDaiver/entry-aad/releases) and check
+1. Download `entrynav2-android-auto-<version>-armhf.tar` from [Android Auto 1.0.0-custom](https://github.com/wowDaiver/entry-aad/releases/tag/v1.0.0-custom) and check
    its SHA-256.
 2. Copy it to the head unit's `/tmp` with `scp`.
 3. **Check the car**: nothing is written. The unit's own loader confirms every library and function the programs need,

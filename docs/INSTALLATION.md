@@ -20,7 +20,7 @@ unit's system, which is writable only while they are copied. Every step was rehe
 - An **ENET cable** between the car's OBD socket and the PC. The PC's network adapter stays on automatic addressing.
 - The head unit's **root password**. It is not provided with this project.
 - The archive `entrynav2-android-auto-<version>-armhf.tar` of a
-  [fork release](https://github.com/wowDaiver/entry-aad/releases), whose SHA-256 matches the
+  [Android Auto 1.0.0-custom release](https://github.com/wowDaiver/entry-aad/releases/tag/v1.0.0-custom), whose SHA-256 matches the
   `.sha256` file published next to it, or one made by `tools/package_release.py`
   ([building](../README.md#building-from-source)). Up to 0.12.0-rc.6, the archive and its folder were called
   `entry-aad-<version>`: for those versions, replace `entrynav2-android-auto` with `entry-aad` in the commands.
@@ -37,7 +37,7 @@ the one in its archive (in 0.10.0, the supervisor is called `evo-trial`, not `aa
 From the PC, in the archive's folder:
 
 ```sh
-scp entrynav2-android-auto-1.0.1-custom-armhf.tar root@169.254.1.0:/tmp/
+scp entrynav2-android-auto-1.0.0-custom-armhf.tar root@169.254.1.0:/tmp/
 ssh root@169.254.1.0
 ```
 
@@ -49,7 +49,7 @@ flash memory yet.
 Nothing is changed during this step.
 
 ```sh
-V=1.0.1-custom
+V=1.0.0-custom
 cd /tmp && rm -rf entrynav2-android-auto-$V && tar -xf entrynav2-android-auto-$V-armhf.tar && cd entrynav2-android-auto-$V
 md5sum -c MD5SUMS
 head -n 1 /etc/version
