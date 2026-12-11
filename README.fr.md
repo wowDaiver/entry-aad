@@ -34,7 +34,7 @@ Sans boîtier, sans remplacer aucun fichier BMW, et mises à jour par clé USB.
   [Compatibilité et configuration](docs/COMPATIBILITY.md#arrows-on-the-g01-cluster--software-146).
 - **Installation par ENET/SSH.** L'archive ARM du fork est non signée. La mise à jour par clé USB exige la signature
   du projet d'origine. [Versions du fork](https://github.com/wowDaiver/entry-aad/releases).
-- **Tableau de bord natif VehicleTelemetry.** Il est distribué séparément du paquet Android Auto.
+- **Tableau de bord natif VehicleTelemetry.** Le code et les instructions d'installation sont sur la branche de télémétrie.
   [Projet VehicleTelemetry](https://github.com/wowDaiver/entry-aad/tree/feat/vehicle-telemetry/development/vehicle-telemetry).
 
 ## Fonctions
@@ -140,7 +140,7 @@ ce qui aide le plus.
   **Wi-Fi de CarPlay** de l'unité ; sans lui, le [câble USB](docs/USB.md) marche aussi.
   Les NBT Evo, ID7 et MGU tournent sur d'autres systèmes : ce projet ne peut pas s'y exécuter.
 - Pour la première installation, un PC avec un client SSH (Windows 10/11, Linux ou macOS) et un **câble ENET** (OBD
-  vers Ethernet). Les mises à jour suivantes se font par clé USB.
+  vers Ethernet). Les mises à jour signées du projet d'origine s'installent par clé USB.
 - Le **mot de passe root** de l'unité. Il n'est pas fourni avec ce projet.
 - Un téléphone Android avec Android Auto.
 
@@ -158,7 +158,7 @@ L'installation est une courte procédure manuelle par SSH, détaillée pas à pa
    `/opt/hmi/data/ro/Plugins/EntryAad`), puis l'unité redémarre.
 5. Sur l'iDrive : *Media*, *Android Auto*, *Démarrer*.
 
-Ensuite, les versions suivantes s'installent sans PC : l'archive copiée telle quelle sur une clé USB, puis *Mettre à
+Les mises à jour signées du projet d'origine s'installent sans PC. Copier l'archive telle quelle sur une clé USB, puis choisir *Mettre à
 jour par clé USB* dans le menu Android Auto. Seule une archive signée par le projet est acceptée, tout est vérifié
 avant d'écrire, et une mise à jour coupée par une panne de courant se termine à la suivante
 ([mettre à jour](docs/INSTALLATION.fr.md#mettre-à-jour)).

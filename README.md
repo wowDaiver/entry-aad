@@ -33,7 +33,7 @@ English · [Français](README.fr.md)
   [Compatibility and setup](docs/COMPATIBILITY.md#arrows-on-the-g01-cluster--software-146).
 - **Installation over ENET/SSH.** The fork's ARM package is unsigned. The iDrive USB updater requires the upstream
   signature. [Fork releases](https://github.com/wowDaiver/entry-aad/releases).
-- **Optional native VehicleTelemetry dashboard.** It is distributed separately from the Android Auto package.
+- **Optional native VehicleTelemetry dashboard.** Its source and installation instructions are on the telemetry branch.
   [VehicleTelemetry project](https://github.com/wowDaiver/entry-aad/tree/feat/vehicle-telemetry/development/vehicle-telemetry).
 
 ## Features
@@ -139,7 +139,7 @@ the most.
   **CarPlay Wi-Fi**; without it, a [USB cable](docs/USB.md) works too.
   NBT Evo, ID7 and MGU units run other systems: this project cannot run on them.
 - For the first installation, a PC with an SSH client (Windows 10/11, Linux or macOS) and an **ENET cable** (OBD to
-  Ethernet). Later updates install from a USB stick.
+  Ethernet). Signed upstream updates can be installed from a USB stick.
 - The head unit's **root password**. It is not provided with this project.
 - An Android phone with Android Auto.
 
@@ -157,7 +157,7 @@ Installation is a short manual procedure over SSH, described step by step in
    `/opt/hmi/data/ro/Plugins/EntryAad`), then the unit restarts.
 5. On iDrive: *Media*, *Android Auto*, *Start Android Auto*.
 
-After that, newer versions install without a PC: the archive copied as is onto a USB stick, then *Update from USB
+Signed upstream updates can be installed without a PC. Copy the archive as is onto a USB stick, then choose *Update from USB
 stick* in the Android Auto menu. Only an archive signed by the project is accepted, everything is checked before
 anything is written, and an update cut by a power failure is finished by the next one
 ([updating](docs/INSTALLATION.md#updating)).
