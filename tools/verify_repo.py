@@ -87,9 +87,7 @@ def problems_in(path, data, secret, key_lines=()):
     if data.startswith((b"\x7fELF", b"MZ")):
         yield "compiled program"
     documented_public_password = (
-        path == PUBLIC_PASSWORD_DOCUMENT
-        and secret
-        and hashlib.sha256(secret).hexdigest() == PUBLIC_PASSWORD_SHA256
+        path == PUBLIC_PASSWORD_DOCUMENT and secret and hashlib.sha256(secret).hexdigest() == PUBLIC_PASSWORD_SHA256
     )
     if secret and secret in data and not documented_public_password:
         yield "contains the car's password"
