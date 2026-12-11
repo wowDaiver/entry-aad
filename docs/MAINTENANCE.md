@@ -13,6 +13,7 @@ The service reads no setting from its environment: its values are fixed, in the 
 | `usb` | Present: Android Auto over a USB cable instead of wireless (the menu's *USB cable instead of wireless* box). Empty, or the name of the only socket to watch: see [USB](USB.md) |
 | `autostart` | Present: Android Auto starts with iDrive (the menu's *Start automatically* box) |
 | `kombi-off` | Present: nothing is sent to the cluster or the head-up display (Ethernet on the G series or MOST on the F series) |
+| `kombi-single-maneuver` | Present when Android Auto starts: send only the next maneuver's graph to the Ethernet cluster. With the file absent, send the full route graph |
 | `kombi-most-layout` | Written by the service on an F series with a MOST cluster: the cluster's address and the fields the BMW navigation uses on it, learned during guidance ([compatibility](COMPATIBILITY.md#arrows-on-the-f-series-cluster)). Deleted, it is learned again at the next BMW guidance; damaged, it is ignored then written again |
 | `gps-telephone` | Present: the phone keeps its own GPS, the car's is not passed on (the menu's *Use the phone's GPS* box). Worth trying on a car without BMW factory navigation whose position drifts: such a car may have no GPS antenna (the service log says which, [below](#the-cars-speed-engine-type-and-navigation-coding)). Never ticked by the service itself |
 | `android-auto-sound` | Present: experimental, the car plays the phone's music and guidance itself, as it plays CarPlay's, instead of over Bluetooth; uncompressed over the same Wi-Fi as the picture (the menu's *Android Auto sound (experimental)* box, see [below](#android-auto-sound-experimental)). Absent: over the car's Bluetooth, as always |
@@ -26,6 +27,18 @@ Example, turn the guidance on the cluster off, then back on:
 touch /var/local/data/AA/kombi-off
 rm /var/local/data/AA/kombi-off
 ```
+
+## Single-maneuver guidance on the G01
+
+On the X3 G01 with EntryNav2 software 146, create the setting over SSH if it is missing. Then choose *Stop Android
+Auto* and *Start Android Auto* in iDrive.
+
+```sh
+mkdir -p /var/local/data/AA
+touch /var/local/data/AA/kombi-single-maneuver
+```
+
+To return to the full route graph, remove the file and restart Android Auto. The `kombi-off` setting takes precedence.
 
 ## Back to Android Auto with MEDIA
 

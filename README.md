@@ -25,6 +25,17 @@ English · [Français](README.fr.md)
 > yours. Read [Status](#status) and the [disclaimer](#licence-and-disclaimer) first. It is not affiliated with BMW or
 > Google.
 
+## What this fork adds
+
+- **Navigation arrows for the X3 G01 with EntryNav2 software 146.** The fork is based on upstream 1.0.0 and restores the
+  optional single-maneuver route graph that upstream removed. An existing `/var/local/data/AA/kombi-single-maneuver`
+  file enables it on the next Android Auto start. Other installations use the full route graph by default.
+  [Compatibility and setup](docs/COMPATIBILITY.md#arrows-on-the-g01-cluster--software-146).
+- **Installation over ENET/SSH.** The fork's ARM package is unsigned. The iDrive USB updater requires the upstream
+  signature. [Fork releases](https://github.com/wowDaiver/entry-aad/releases).
+- **Optional native VehicleTelemetry dashboard.** It is distributed separately from the Android Auto package.
+  [VehicleTelemetry project](https://github.com/wowDaiver/entry-aad/tree/feat/vehicle-telemetry/development/vehicle-telemetry).
+
 ## Features
 
 <table>
@@ -86,17 +97,17 @@ switches the app off if iDrive crashes several times in a row after loading it.
 
 1. **Check your car.** It needs an EntryNav2 head unit, a 1280×480, 800×480 or 1440×540 screen, and the root
    password; see [Requirements](#requirements).
-2. **Download** the latest archive from [Releases](https://github.com/Jiraiya43/EntryNav2-Android-Auto/releases).
+2. **Download** the archive from [Fork releases](https://github.com/wowDaiver/entry-aad/releases).
 3. **Install once over SSH**, following the [installation guide](docs/INSTALLATION.md). Its step 2 checks the car
    without writing anything.
 4. **Start**: on iDrive, *Media*, *Android Auto*, *Start Android Auto*, then accept the car on the phone.
-5. **Update later from a USB stick**: copy the new archive onto it, then *Update from USB stick* in the menu.
+5. **Update the fork over SSH**, using the same installation guide.
 
 ## Status
 
 | | |
 |---|---|
-| Latest release | [1.0.0](https://github.com/Jiraiya43/EntryNav2-Android-Auto/releases/latest), the first stable version, tried in a car |
+| Upstream base | [1.0.0](https://github.com/Jiraiya43/EntryNav2-Android-Auto/releases/tag/v1.0.0), the first stable version, tried in a car |
 | Tried in a car | the reference car, a 2019 BMW G20 (iDrive software `202111011321`) |
 | Other cars | about twenty, reported by their owners ([below](#compatible-cars)); a compatibility check is built in |
 | Next | the [roadmap](ROADMAP.md) says what is left |
@@ -137,7 +148,7 @@ the most.
 Installation is a short manual procedure over SSH, described step by step in
 [docs/INSTALLATION.md](docs/INSTALLATION.md) ([French](docs/INSTALLATION.fr.md)):
 
-1. Download `entrynav2-android-auto-<version>-armhf.tar` from [Releases](https://github.com/Jiraiya43/EntryNav2-Android-Auto/releases) and check
+1. Download `entrynav2-android-auto-<version>-armhf.tar` from [Fork releases](https://github.com/wowDaiver/entry-aad/releases) and check
    its SHA-256.
 2. Copy it to the head unit's `/tmp` with `scp`.
 3. **Check the car**: nothing is written. The unit's own loader confirms every library and function the programs need,

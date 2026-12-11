@@ -30,6 +30,8 @@ constexpr char kPhoneAudio[] = "/var/local/data/AA/android-auto-sound";
 constexpr char kKombiMostShown[] = "/var/local/data/AA/kombi-most.shown";
 // That cluster's address and the fields the BMW navigation uses on it, learned while it guides (kombi_most_layout.hpp).
 constexpr char kKombiMostLayout[] = "/var/local/data/AA/kombi-most-layout";
+// Present: send only the next maneuver's graph to the Ethernet cluster.
+constexpr char kKombiSingle[] = "/var/local/data/AA/kombi-single-maneuver";
 // Present: Android Auto over a USB cable instead of wireless. Empty, or the one USB port to use ("1-1").
 constexpr char kUsb[] = "/var/local/data/AA/usb";
 constexpr char kAppLog[] = "/var/local/data/AA/app.log";

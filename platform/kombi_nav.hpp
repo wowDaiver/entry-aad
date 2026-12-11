@@ -50,6 +50,7 @@ struct ArrowsConfig {
     uint32_t handle;             // the guidance instance, 0xC8 on every boot seen
     std::string offFile;         // present: the arrows are off
     std::string markerFile;      // present: an arrow may be up
+    std::string singleFile;      // present at construction: only the next maneuver's graph
     double bmwStopCheckS;        // after a stop, how long the BMW navigation may still guide before the next one
     GuideSettings guide;
     ArrowsConfig();
@@ -121,6 +122,7 @@ private:
     void usePort(uint16_t port);
 
     const ArrowsConfig config_;
+    const bool singleManeuver_;
     RouteGraph graph_;
     ClusterLink link_;
     Output output_;

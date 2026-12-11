@@ -177,12 +177,12 @@ Trial of 12 November 2026: the cluster accepts the first route template of the c
 but refuses the second (method `0x000E`, template `0x27000001`, answer `0x26`). The seventeen
 previous requests succeed; it is not a systematic refusal of the client or of the language.
 
-Up to 0.13.0-rc.23, a file set by hand selected a closed graph for the next change of direction (one text, one
-route, the templates of maneuver 0, its list and the guidance state, 14 requests without lanes), which this cluster
-accepted: the user confirmed the arrows with Google Maps and Yandex Maps on their EntryNav2 G01 002.146.002, on the
-0.12.0-rc.2 base. Since 1.0.0 the service reads no setting file but `kombi-off`, and that graph is gone with its file:
-this cluster gets the whole route again, and refuses it. The exact OEM meaning of `0x26` remains unknown. If its
-refusals bother, `kombi-off` sends nothing to the cluster ([maintenance](MAINTENANCE.md)).
+The optional graph sends the next maneuver and reuses its road and text resources for later turns. It sends 14 requests
+on route start without lane guidance. Google Maps and Yandex Maps arrows were confirmed on an EntryNav2 G01
+002.146.002, on the 0.12.0-rc.2 base.
+
+Upstream 1.0.0 removed this mode. This fork restores it through `/var/local/data/AA/kombi-single-maneuver`. If the file
+is missing, [create it over SSH](MAINTENANCE.md#single-maneuver-guidance-on-the-g01) and restart Android Auto.
 
 ## Arrows on the F-series cluster
 
