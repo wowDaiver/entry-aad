@@ -30,9 +30,13 @@ CarInbox::CarInbox()
       rotaryDrops_(0),
       focus_(kFocusNone),
       keyframe_(false),
+      audioLoss_(false),
       night_(-1),
       nightStarted_(false),
       nightChanged_(false),
+      carGuides_(false),
+      guidanceChanged_(false),
+      carKept_(false),
       microphoneOpen_(false) {
     pthread_mutex_init(&mutex_, nullptr);
     // Not optional, unlike touch: keys, the microphone and the video focus all reach the session through it.
@@ -162,6 +166,27 @@ void CarInbox::postNight(bool night) {
     }
 }
 
+void CarInbox::postCarGuidance(bool guiding) {
+    bool changed;
+    {
+        MutexLock lock(mutex_);
+        changed = guiding != carGuides_;
+        carGuides_ = guiding;
+        guidanceChanged_ = guidanceChanged_ || changed;
+    }
+    if (changed) {
+        wake();
+    }
+}
+
+void CarInbox::postCarKeptGuidance() {
+    {
+        MutexLock lock(mutex_);
+        carKept_ = true;
+    }
+    wake();
+}
+
 void CarInbox::postLocation(const CarLocation& location) {
     bool started;
     {
@@ -170,6 +195,17 @@ void CarInbox::postLocation(const CarLocation& location) {
         started = location_.started;
     }
     if (started) {
+        wake();
+    }
+}
+
+void CarInbox::postCarReadings(const CarReadings& readings) {
+    bool due;
+    {
+        MutexLock lock(mutex_);
+        due = carSensors_.update(readings);
+    }
+    if (due) {
         wake();
     }
 }
@@ -191,6 +227,14 @@ void CarInbox::postMicrophone(const uint8_t* pcm, size_t size) {
     }
 }
 
+void CarInbox::postAudioLoss() {
+    {
+        MutexLock lock(mutex_);
+        audioLoss_ = true;
+    }
+    wake();
+}
+
 void CarInbox::take(CarBatch& batch) {
     batch.touches.clear();
     batch.keys.clear();
@@ -202,14 +246,30 @@ void CarInbox::take(CarBatch& batch) {
     focus_ = kFocusNone;
     batch.keyframe = keyframe_;
     keyframe_ = false;
+    batch.audioLoss = audioLoss_;
+    audioLoss_ = false;
     batch.nightChanged = nightChanged_ && nightStarted_;
     nightChanged_ = false;
+    batch.guidanceChanged = guidanceChanged_;
+    guidanceChanged_ = false;
+    batch.guidanceKept = carKept_;
+    carKept_ = false;
     batch.microphone.swap(microphone_);
 }
 
 std::vector<std::vector<uint8_t>> CarInbox::takeLocation(uint64_t nowMs) {
     MutexLock lock(mutex_);
     return location_.take(nowMs);
+}
+
+std::vector<std::vector<uint8_t>> CarInbox::takeCarSensors() {
+    MutexLock lock(mutex_);
+    return carSensors_.take();
+}
+
+uint32_t CarInbox::carSensorsGiven() {
+    MutexLock lock(mutex_);
+    return carSensors_.everGiven;
 }
 
 void CarInbox::deferFocus(FocusRequest focus) {
@@ -231,6 +291,11 @@ int CarInbox::nightState() {
     return night_;
 }
 
+bool CarInbox::carGuides() {
+    MutexLock lock(mutex_);
+    return carGuides_;
+}
+
 void CarInbox::bindInput() {
     MutexLock lock(mutex_);
     inputBound_ = true;
@@ -249,6 +314,11 @@ void CarInbox::startLocation(uint32_t periodMs) {
     location_.subscribe(periodMs);
 }
 
+bool CarInbox::startCarSensor(uint32_t type) {
+    MutexLock lock(mutex_);
+    return carSensors_.start(type);
+}
+
 void CarInbox::setMicrophoneOpen(bool open) {
     MutexLock lock(mutex_);
     microphoneOpen_ = open;
@@ -257,9 +327,10 @@ void CarInbox::setMicrophoneOpen(bool open) {
     }
 }
 
-void CarInbox::stopLocation() {
+void CarInbox::stopSensors() {
     MutexLock lock(mutex_);
     location_.reset();
+    carSensors_.reset();
 }
 
 void CarInbox::reset() {
@@ -270,8 +341,12 @@ void CarInbox::reset() {
     keyDrops_ = rotaryDrops_ = 0;
     focus_ = kFocusNone;
     keyframe_ = false;
+    audioLoss_ = false;
     nightStarted_ = nightChanged_ = false;
+    // The car's guidance is kept, not its changes: they were for the last phone, a new one is told none.
+    guidanceChanged_ = carKept_ = false;
     location_.reset();
+    carSensors_.reset();
     microphoneOpen_ = false;
     microphone_.clear();
     emptyWake();

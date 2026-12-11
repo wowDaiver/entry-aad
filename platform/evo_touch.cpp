@@ -28,38 +28,8 @@ namespace evo {
 
 static const uint16_t kTouchPort = 30567;
 
-bool parseIpv4Udp(const uint8_t* p, size_t n, UdpView& out) {
-    if (!p || n < 20 || (p[0] >> 4) != 4) {
-        return false;
-    }
-    const size_t ihl = static_cast<size_t>(p[0] & 0x0f) * 4;
-    const size_t total = (static_cast<size_t>(p[2]) << 8) | p[3];
-    if (ihl < 20 || total < ihl + 8 || total > n || p[9] != 17) {
-        return false;
-    }
-    if (((static_cast<unsigned>(p[6]) << 8) | p[7]) & 0x3fff) {
-        return false;  // MF flag or fragment offset
-    }
-    const uint8_t* u = p + ihl;
-    const size_t ulen = (static_cast<size_t>(u[4]) << 8) | u[5];
-    if (ulen < 8 || ihl + ulen > total) {
-        return false;
-    }
-    out.src = (static_cast<uint32_t>(p[12]) << 24) | (static_cast<uint32_t>(p[13]) << 16) |
-              (static_cast<uint32_t>(p[14]) << 8) | p[15];
-    out.sport = static_cast<uint16_t>((u[0] << 8) | u[1]);
-    out.dport = static_cast<uint16_t>((u[2] << 8) | u[3]);
-    out.data = u + 8;
-    out.len = ulen - 8;
-    return true;
-}
-
 bool isTouchPdu(const uint8_t* b, size_t n) {
     return n >= 4 && b[0] == 0xB0 && b[1] == 0x04 && b[2] == 0x80 && b[3] == 0x02;
-}
-
-bool isWifiInterface(const char* name) {
-    return name && (strncmp(name, "wlan", 4) == 0 || strncmp(name, "p2p", 3) == 0);
 }
 
 TouchSource::Verdict TouchSource::judge(int ifindex, bool wired, const UdpView& u) {
@@ -99,7 +69,7 @@ void TouchTracker::reset() {
     reasm_ = aa::TouchReassembler();
     haveMsg_ = false;
     prevSeq0_ = prevSeq1_ = 0;
-    messages_ = 0;
+    messages_ = skipped_ = 0;
     lastN_ = 0;
 }
 
@@ -176,6 +146,10 @@ int TouchTracker::feed(const uint8_t* buf, size_t n, aa::TouchEventOut* evs, int
         haveMsg_ = true;
         prevSeq0_ = msgs[mi].seq0;
         prevSeq1_ = msgs[mi].seq1;
+        if (!aa::carriesTouchData(msgs[mi])) {
+            ++skipped_;  // as iDrive: no finger changes (evo_touch_frame.hpp)
+            continue;
+        }
         aa::TouchContact c[NS];
         int declared = 0;
         const int nc = aa::parseTouchStream(msgs[mi], c, NS, &declared);
@@ -407,9 +381,9 @@ void EvoTouch::stop() {
 
 void EvoTouch::summary() const {
     ELOG("Touch",
-         "summary: mode=%s datagrams_copied=%u touch_frames=%u others=%u events=%u sent_to_aa=%u "
-         "received_by_our_socket=%u sender=%s:%u socket_refused=%u",
-         inputModeName(mode_), tapped_, touchPdus_, otherPdus_, events_, sent_, stolen_,
+         "summary: mode=%s datagrams_copied=%u touch_frames=%u without_touch_data=%u others=%u events=%u "
+         "sent_to_aa=%u received_by_our_socket=%u sender=%s:%u socket_refused=%u",
+         inputModeName(mode_), tapped_, touchPdus_, tracker_.skipped(), otherPdus_, events_, sent_, stolen_,
          source_.known() ? ipText(source_.ip()).c_str() : "?", source_.port(), stealRefused_ ? 1 : 0);
 }
 
@@ -527,9 +501,22 @@ void EvoTouch::handle(const UdpView& u, int ifindex, uint32_t now) {
         ELOG("Touch", "touch sender: %s:%u on %s", ipText(source_.ip()).c_str(), source_.port(), name.c_str());
     }
     ++touchPdus_;
-    lastFrameMs_ = now;
-    const unsigned rawMax = mode_ == INPUT_OBSERVE ? 80 : 12;
-    if (rawLogged_ < rawMax) {
+    aa::TouchEventOut ev[16];
+    tracker_.setPictureStarted(pictureStarted_);
+    const unsigned messagesBefore = tracker_.messages(), skippedBefore = tracker_.skipped();
+    const int n = tracker_.feed(u.data, u.len, ev, 16);
+    // A datagram whose messages all lacked touch data says nothing of the fingers: it does not hold off the release
+    // of a finger whose "up" was lost (the F45 of #266 sends such messages with no finger on the screen too).
+    if (tracker_.messages() != messagesBefore || tracker_.skipped() == skippedBefore) {
+        lastFrameMs_ = now;
+    }
+    // Datagrams logged raw: observing, the first ones; forwarding, the first ones that pressed, moved or lifted a
+    // finger, or were not understood. The first frames of a session can all be empty (#266: twelve without a finger
+    // before the first touch), which left nothing to read when a swipe arrived as a tap. A message split over several
+    // datagrams shows its last one only.
+    const bool observe = mode_ == INPUT_OBSERVE;
+    const unsigned rawMax = observe ? 80 : 12;
+    if (rawLogged_ < rawMax && (observe || n != 0)) {
         ++rawLogged_;
         char hex[3 * 128 + 1];
         size_t o = 0;
@@ -539,9 +526,6 @@ void EvoTouch::handle(const UdpView& u, int ifindex, uint32_t now) {
         hex[o] = 0;
         ELOG("Touch", "raw %u B: %s", (unsigned)u.len, hex);
     }
-    aa::TouchEventOut ev[16];
-    tracker_.setPictureStarted(pictureStarted_);
-    const int n = tracker_.feed(u.data, u.len, ev, 16);
     if (n < 0 && rawLogged_ <= rawMax) {
         ELOG("Touch", "touch frame incomplete or not recognised");
     }

@@ -18,6 +18,7 @@
 #include "evo_knob.hpp"
 #include "evo_touch.hpp"
 #include "media_recall.hpp"
+#include "touch_fixture.hpp"
 #define CHECK(x)                                                 \
     do {                                                         \
         if (!(x)) {                                              \
@@ -62,15 +63,25 @@ static size_t fromPhone(uint8_t* p, size_t n) {
     return n;
 }
 
+static size_t touchDatagram(const unsigned char* frame, size_t first, size_t records, unsigned char* out) {
+    namespace pdu = aa::touchpdu;
+    const size_t bytes = pdu::kRecord * records;
+    const size_t size = pdu::kHeader + bytes;
+    memcpy(out, frame, pdu::kHeader);
+    out[7] = static_cast<unsigned char>(size - 8);
+    memcpy(out + pdu::kHeader, frame + pdu::kHeader + pdu::kRecord * first, bytes);
+    return size;
+}
+
 static int frame(evo::TouchTracker& t, int x, int y, int state, unsigned char seq, aa::TouchEventOut* ev) {
-    unsigned char f[112];
+    unsigned char f[touch_fixture::kFrameBytes];
     aa::TouchContact c;
     c.id = 0;
     c.state = state;
     c.x = x;
     c.y = y;
     c.size = 10;
-    aa::buildTouchFrame(f, &c, 1, 0, seq);
+    touch_fixture::buildTouchFrame(f, c, seq);
     return t.feed(f, sizeof(f), ev, 16);
 }
 
@@ -100,7 +111,8 @@ static size_t countOf(const std::string& s, const char* part) {
 }
 
 // What the F-series cluster's guidance fields do on the reader's connection (kombi_most.cpp): three copies asked in a
-// row at its first tick (MostHud::shadowAll), given back at the end (MostHud::unshadow).
+// row at its first tick (MostHud::shadowAll), given back at the end (MostHud::unshadow). Told when the connection is
+// lost instead, as the car's sound routes are (car_audio.cpp): it says so on the child's output.
 class CopyingPeer : public evo::VmostPeer {
 public:
     CopyingPeer() : ticks_(0) {}
@@ -118,6 +130,10 @@ public:
         port.shadow(0x52, 0x00, false);
         port.shadow(0x82, 0x00, false);
         port.shadow(0x02, 0x00, false);
+    }
+    void connectionLost() override {
+        printf("peer: connection lost\n");
+        fflush(stdout);
     }
 
 private:
@@ -160,7 +176,7 @@ static int runReader(const LinkCase& c, const char* lib, const std::string& sock
         {
             evo::EvoKnob knob;
             if (c.peer) {
-                knob.setPeer(&peer);
+                knob.addPeer(&peer);
             }
             if (!knob.start(evo::INPUT_OBSERVE, &ignoreKey, nullptr)) {
                 code = 3;
@@ -217,6 +233,7 @@ static void vmostLinkLost(const char* lib) {
         const size_t left = l.find("vmostd leaves");
         const bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0 && left != std::string::npos &&
                         countOf(l.substr(0, left), "send ") == 8 && l.find(c.shows) != std::string::npos &&
+                        (!c.peer || countOf(readText(out), "peer: connection lost\n") == 1) &&
                         countOf(l, "disconnect\n") == 1 && countOf(l.substr(left), "deregister") == 0 &&
                         countOf(l.substr(left), "register 82.00") == 0;
         if (!ok) {
@@ -239,9 +256,80 @@ static void vmostLinkLost(const char* lib) {
     rmdir(dir);
 }
 
+// The track rocker's filter: its Get (15.02.511) goes with the phone button's only when the knob has track keys
+// (sound through Android Auto); without them, the reads of before, nothing more.
+static bool g_musicPlays;
+static bool musicPlays(void*) {
+    return g_musicPlays;
+}
+static void trackRockerRead(const char* lib) {
+    char dir[] = "/tmp/entry-knob-track-XXXXXX";
+    CHECK(mkdtemp(dir));
+    const std::string sock = std::string(dir) + "/vmost_sockstream", log = std::string(dir) + "/vmost.log";
+    const int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(s >= 0);
+    sockaddr_un a;
+    memset(&a, 0, sizeof(a));
+    a.sun_family = AF_UNIX;
+    strncpy(a.sun_path, sock.c_str(), sizeof(a.sun_path) - 1);
+    CHECK(bind(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
+    for (int withKeys = 0; withKeys < 2; ++withKeys) {
+        unlink(log.c_str());
+        fflush(stdout);
+        fflush(stderr);
+        const pid_t pid = fork();
+        if (pid == 0) {
+            const int fd = open("/dev/null", O_WRONLY);
+            if (fd >= 0) {
+                dup2(fd, STDOUT_FILENO);
+                close(fd);
+            }
+            setenv("FAKE_VMOST_LOG", log.c_str(), 1);
+            evo::setVmostForTest(sock.c_str(), lib);
+            int code = 3;
+            {
+                evo::EvoKnob knob;
+                if (withKeys) {
+                    knob.setTrackKeys(&musicPlays, nullptr);
+                }
+                if (knob.start(evo::INPUT_OBSERVE, &ignoreKey, nullptr)) {
+                    // The volume level's read comes last among the reads at the start.
+                    for (int i = 0; i < 500 && readText(log).find("20.00.c08") == std::string::npos; ++i) {
+                        usleep(10000);
+                    }
+                    code = readText(log).find("20.00.c08") == std::string::npos ? 4 : 0;
+                    knob.stop();
+                }
+            }
+            _exit(code);
+        }
+        int status = -1;
+        while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        }
+        const std::string l = readText(log);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        CHECK(countOf(l, "send addr=ffff 15.02.400 op=1") == 1);
+        CHECK(countOf(l, "send addr=ffff 15.02.511 op=1") == (withKeys ? 1u : 0u));
+        // The other skip inputs, read once each with the track keys only: the wheel's and the centre console's.
+        static const char* const others[] = {"15.02.512", "15.02.513", "15.02.c30", "15.02.c31", "15.0c.c07"};
+        for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); ++i) {
+            CHECK(countOf(l, (std::string("send addr=ffff ") + others[i] + " op=1 len=0").c_str()) ==
+                  (withKeys ? 1u : 0u));
+        }
+    }
+    close(s);
+    unlink(sock.c_str());
+    unlink(log.c_str());
+    rmdir(dir);
+    puts(
+        "PASS controller reader: the track rocker's read and the other skip inputs' only with track keys (sound "
+        "through Android Auto)");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) {
         vmostLinkLost(argv[1]);
+        trackRockerRead(argv[1]);
     }
     evo::InputMode mode;
     CHECK(evo::parseInputMode(nullptr, mode) && mode == evo::INPUT_OFF);
@@ -251,14 +339,14 @@ int main(int argc, char** argv) {
     CHECK(!evo::parseInputMode("Forward", mode));
 
     // IPv4/UDP view as delivered by AF_PACKET SOCK_DGRAM (network header first).
-    uint8_t pdu[112];
+    uint8_t pdu[touch_fixture::kFrameBytes];
     aa::TouchContact c0;
     c0.id = 0;
     c0.state = 1;
     c0.x = 640;
     c0.y = 240;
     c0.size = 9;
-    aa::buildTouchFrame(pdu, &c0, 1, 0, 0);
+    touch_fixture::buildTouchFrame(pdu, c0, 0);
     uint8_t pkt[256];
     evo::UdpView u;
     size_t n = ipUdp(pkt, pdu, sizeof(pdu), 30501, 30567);
@@ -332,9 +420,9 @@ int main(int argc, char** argv) {
     CHECK(f45.activeCount() == 1);                                                                 // still down
     CHECK(frame(f45, 380, 205, 0x7, 36, ev) == 1 && ev[0].action == 1 && f45.activeCount() == 0);  // 01 11: up
     {
-        unsigned char raw[112];
+        unsigned char raw[touch_fixture::kFrameBytes];
         aa::TouchContact c = {2, 0xE, 640, 240, 9};  // id 2, bits 6-7 = 11, state 2
-        aa::buildTouchFrame(raw, &c, 1, 0, 0);
+        touch_fixture::buildTouchFrame(raw, c, 0);
         aa::TouchReassembler r;
         aa::TouchMsg msg[aa::kTouchMaxMsgs];
         aa::TouchContact got[2];
@@ -342,6 +430,52 @@ int main(int argc, char** argv) {
         CHECK(r.feed(raw, sizeof(raw), msg, aa::kTouchMaxMsgs) == 1 &&
               aa::parseTouchStream(msg[0], got, 2, &declared) == 1 && declared == 1 && got[0].state == 2 &&
               got[0].id == 2 && got[0].x == 640 && got[0].y == 240);
+    }
+    // An F45 (202402191339, #266), frames from its log: 1 ms after a press, a message without touch data as iDrive
+    // reads it (byte 2 of record 1's data, byte 0 of record 2's), which leaves iDrive's fingers as they were. Read as a
+    // touch frame it had no finger: the finger was lifted at once, and every swipe reached the phone as a tap.
+    {
+        static const unsigned char press[112] = {
+            0xb0, 0x04, 0x80, 0x02, 0x00, 0x00, 0x00, 0x68, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x02, 0x00,
+            0x00, 0xc5, 0x40, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc1, 0x40, 0xe1, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0xc1, 0x40, 0xe2, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc1, 0x40, 0xe3, 0x00, 0x00, 0x40, 0x0d,
+            0x00, 0xc1, 0x40, 0xe4, 0x80, 0x01, 0x02, 0x6b, 0x00, 0xc1, 0x40, 0xe5, 0x00, 0x60, 0x26, 0x10,
+            0x00, 0xc1, 0x40, 0xe6, 0x00, 0xfa, 0x00, 0x04, 0x00, 0xc1, 0x40, 0xe7, 0xfe, 0xfe, 0x03, 0xfd,
+            0x00, 0xc1, 0x40, 0xe8, 0x00, 0xfe, 0x04, 0x00, 0x00, 0xc1, 0x40, 0xe9, 0xfa, 0xf8, 0xf6, 0xfa,
+            0x00, 0xc1, 0x40, 0xea, 0xf6, 0xf8, 0xfa, 0x00, 0x00, 0xc3, 0x40, 0xeb, 0xfb, 0xfb, 0xf9, 0x01,
+        };
+        static const unsigned char other[112] = {
+            0xb0, 0x04, 0x80, 0x02, 0x00, 0x00, 0x00, 0x68, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x02, 0x00,
+            0x00, 0xc5, 0x40, 0xec, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc1, 0x40, 0xed, 0x00, 0x00, 0x2a, 0x00,
+            0x00, 0xc1, 0x40, 0xee, 0x4f, 0xc0, 0x00, 0x00, 0x00, 0xc1, 0x40, 0xef, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0xc1, 0x40, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc1, 0x40, 0xf1, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0xc1, 0x40, 0xf2, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc1, 0x40, 0xf3, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0xc1, 0x40, 0xf4, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc1, 0x40, 0xf5, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0xc1, 0x40, 0xf6, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc3, 0x40, 0xf7, 0x00, 0x00, 0x00, 0x00,
+        };
+        evo::TouchTracker swipe;
+        CHECK(swipe.feed(press, sizeof(press), ev, 16) == 1 && ev[0].action == 0 && ev[0].p[0].x == 619 &&
+              ev[0].p[0].y == 96);
+        CHECK(swipe.feed(other, sizeof(other), ev, 16) == 0 && swipe.activeCount() == 1 && swipe.skipped() == 1);
+        CHECK(frame(swipe, 640, 90, 2, 0xf8, ev) == 1 && ev[0].action == 2 && ev[0].p[0].x == 640);
+        CHECK(frame(swipe, 700, 80, 2, 0x04, ev) == 1 && ev[0].action == 2 && ev[0].p[0].x == 700);
+        CHECK(frame(swipe, 700, 80, 3, 0x10, ev) == 1 && ev[0].action == 1 && swipe.activeCount() == 0);
+        // Two fingers, the second down 36 ms after the first with such a message in between: a pinch, where the second
+        // finger used to start a gesture of its own.
+        static const unsigned char twoFingers[112] = {
+            0xb0, 0x04, 0x80, 0x02, 0x00, 0x00, 0x00, 0x68, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x02, 0x00,
+            0x00, 0xc5, 0x40, 0x68, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc1, 0x40, 0x69, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0xc1, 0x40, 0x6a, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc1, 0x40, 0x6b, 0x00, 0x00, 0x40, 0x17,
+            0x00, 0xc1, 0x40, 0x6c, 0x40, 0x02, 0x02, 0x3d, 0x00, 0xc1, 0x40, 0x6d, 0x00, 0xfb, 0x25, 0x20,
+            0x00, 0xc1, 0x40, 0x6e, 0x01, 0xf1, 0x01, 0x43, 0x00, 0xc1, 0x40, 0x6f, 0x2a, 0x11, 0x01, 0xfc,
+            0x00, 0xc1, 0x40, 0x70, 0xff, 0xfd, 0x03, 0xff, 0x00, 0xc1, 0x40, 0x71, 0xfb, 0xf9, 0xf7, 0xfb,
+            0x00, 0xc1, 0x40, 0x72, 0xf7, 0xf8, 0xf9, 0xff, 0x00, 0xc3, 0x40, 0x73, 0xfa, 0xfb, 0xf8, 0xff,
+        };
+        evo::TouchTracker pinch;
+        CHECK(frame(pinch, 574, 251, 1, 0xe0, ev) == 1 && ev[0].action == 0);  // the first finger
+        CHECK(pinch.feed(other, sizeof(other), ev, 16) == 0 && pinch.activeCount() == 1 && pinch.skipped() == 1);
+        CHECK(pinch.feed(twoFingers, sizeof(twoFingers), ev, 16) == 2 && ev[0].action == 5 && ev[0].n == 2 &&
+              ev[0].p[ev[0].index].x == 497 && ev[1].action == 2 && pinch.activeCount() == 2);
     }
     // A MINI: the phone's display starts 40 columns into the panel (its left margin) and is 1200x480. A finger is sent
     // in the phone's pixels: 40 less, kept inside its display. Before, it landed 40 pixels right of it (#78, #88).
@@ -388,13 +522,13 @@ int main(int argc, char** argv) {
         CHECK(frame(tr, 420, 100, 2, 72, ev) == 1 && ev[0].action == 2 && !phone.admit(ev[0], false));
         // Two fingers: the phone saw the first one go down, not the second one, which came after the picture left.
         aa::TouchContact two[2] = {{0, 2, 420, 100, 9}, {1, 1, 600, 300, 9}};
-        unsigned char f2[112];
-        aa::buildTouchFrame(f2, two, 2, 0, 84);
+        unsigned char f2[touch_fixture::kFrameBytes];
+        touch_fixture::buildTouchFrame(f2, two, 2, 84);
         CHECK(tr.feed(f2, sizeof(f2), ev, 16) == 1 && ev[0].action == 5 && !phone.admit(ev[0], false));
-        aa::buildTouchFrame(f2, two, 1, 0, 96);  // the second finger lifts
+        touch_fixture::buildTouchFrame(f2, two, 1, 96);  // the second finger lifts
         CHECK(tr.feed(f2, sizeof(f2), ev, 16) == 1 && ev[0].action == 6 && !phone.admit(ev[0], false));
         two[0].state = 3;  // then the first one
-        aa::buildTouchFrame(f2, two, 1, 0, 108);
+        touch_fixture::buildTouchFrame(f2, two, 1, 108);
         CHECK(tr.feed(f2, sizeof(f2), ev, 16) == 1 && ev[0].action == 1 && phone.admit(ev[0], false) && !phone.any());
     }
     // The picture leaves (a popup, the reverse camera) during a pinch: the phone saw the first finger go down, the
@@ -406,8 +540,8 @@ int main(int argc, char** argv) {
         evo::PhoneFingers phone;
         CHECK(frame(tr, 200, 100, 1, 0, ev) == 1 && phone.admit(ev[0], true));
         aa::TouchContact two[2] = {{0, 2, 200, 100, 9}, {1, 1, 600, 300, 9}};
-        unsigned char f2[112];
-        aa::buildTouchFrame(f2, two, 2, 0, 12);
+        unsigned char f2[touch_fixture::kFrameBytes];
+        touch_fixture::buildTouchFrame(f2, two, 2, 12);
         CHECK(tr.feed(f2, sizeof(f2), ev, 16) == 1 && !phone.admit(ev[0], false));  // the picture has just left
         const int n = tr.releaseAll(ev, 16);
         CHECK(n == 2 && ev[0].action == 6 && ev[1].action == 1);
@@ -418,19 +552,18 @@ int main(int argc, char** argv) {
     }
     // The same message split over three datagrams.
     evo::TouchTracker s;
-    unsigned char whole[112], parts[3 * 112];
-    int sizes[3];
-    const int per[3] = {2, 5, 5};
+    unsigned char whole[touch_fixture::kFrameBytes], part[touch_fixture::kFrameBytes];
     aa::TouchContact c1;
     c1.id = 1;
     c1.state = 1;
     c1.x = 300;
     c1.y = 100;
     c1.size = 5;
-    aa::buildTouchFrame(whole, &c1, 1, 0, 0);
-    CHECK(aa::splitTouchFrame(whole, per, 3, parts, sizes) == 3);
-    CHECK(s.feed(parts, sizes[0], ev, 16) == 0 && s.feed(parts + 112, sizes[1], ev, 16) == 0);
-    CHECK(s.feed(parts + 224, sizes[2], ev, 16) == 1 && ev[0].action == 0 && ev[0].p[0].id == 1 && ev[0].p[0].x == 300);
+    touch_fixture::buildTouchFrame(whole, c1, 0);
+    CHECK(s.feed(part, touchDatagram(whole, 0, 2, part), ev, 16) == 0);
+    CHECK(s.feed(part, touchDatagram(whole, 2, 5, part), ev, 16) == 0);
+    CHECK(s.feed(part, touchDatagram(whole, 7, 5, part), ev, 16) == 1 && ev[0].action == 0 && ev[0].p[0].id == 1 &&
+          ev[0].p[0].x == 300);
     aa::TouchContact last[5];
     CHECK(s.lastContacts(last, 5) == 1 && last[0].y == 100 && s.messages() == 1);
 
@@ -623,6 +756,22 @@ int main(int argc, char** argv) {
             rec.n = beforeHold;  // the recorder keeps 16 events
             rec.apps = appsBefore;
         }
+        {
+            const int beforeHold = rec.n, appsBefore = rec.apps;
+            pv.data = kNav;
+            kk.onMessage(pv);
+            CHECK(rec.n == beforeHold + 1);
+            kk.attachForTest(evo::INPUT_FORWARD, nullptr, nullptr);
+            pv.data = k0;
+            kk.onMessage(pv);  // the callback is gone when the held key is released
+            kk.attachForTest(evo::INPUT_FORWARD, &Rec::ev, &rec);
+            kk.setOwned(false);
+            kk.pollTurnForTest();
+            CHECK(rec.n == beforeHold + 1);  // no stale release after reattaching
+            kk.setOwned(true);
+            rec.n = beforeHold;
+            rec.apps = appsBefore;
+        }
         // COM held when a call starts: its press went to Android Auto, so its release goes there too instead of
         // iDrive's call screen, or the phone keeps the key down. A COM pressed during the call stays iDrive's.
         {
@@ -648,6 +797,79 @@ int main(int argc, char** argv) {
             rec.n = beforeCall;
             rec.apps = appsBefore;
             rec.locals = localsBefore;
+        }
+        // While the BMW navigation guides, iDrive's map key stays with iDrive (its map, as iDrive keeps it from
+        // CarPlay): MAP on a G controller, whose NAV still opens Android Auto's navigation. A MAP held when the
+        // guidance starts is released to Android Auto, where its press went. Otherwise MAP opens Android Auto's
+        // navigation.
+        {
+            const int before = rec.n, appsBefore = rec.apps, localsBefore = rec.locals;
+            uint8_t kMap[7] = {0, 0, 0, 0, 0, 0, 1};
+            pv.data = kMap;
+            kk.onMessage(pv);
+            pv.data = k0;
+            kk.onMessage(pv);
+            CHECK(rec.n == before + 2 && rec.e[before].keycode == aa::AAK_NAVIGATION && rec.e[before].down == 1 &&
+                  rec.apps == appsBefore + 1 && !strcmp(rec.appKey, "MAP") && rec.locals == localsBefore);
+            kk.setMapToIdrive(true);
+            pv.data = kMap;
+            kk.onMessage(pv);
+            pv.data = k0;
+            kk.onMessage(pv);
+            CHECK(rec.n == before + 2 && rec.apps == appsBefore + 1 && rec.locals == localsBefore + 1 &&
+                  !strcmp(rec.localKey, "MAP"));
+            pv.data = kNav;
+            kk.onMessage(pv);
+            pv.data = k0;
+            kk.onMessage(pv);
+            CHECK(rec.n == before + 4 && rec.e[before + 2].keycode == aa::AAK_NAVIGATION &&
+                  rec.apps == appsBefore + 2 && !strcmp(rec.appKey, "NAV") && rec.locals == localsBefore + 1);
+            kk.setMapToIdrive(false);
+            pv.data = kMap;
+            kk.onMessage(pv);
+            kk.setMapToIdrive(true);  // the guidance starts while MAP is held
+            pv.data = k0;
+            kk.onMessage(pv);
+            CHECK(rec.n == before + 6 && rec.e[before + 4].down == 1 && rec.e[before + 5].down == 0 &&
+                  rec.e[before + 5].keycode == aa::AAK_NAVIGATION && rec.locals == localsBefore + 1);
+            kk.setMapToIdrive(false);  // it ended: MAP opens Android Auto's navigation again
+            pv.data = kMap;
+            kk.onMessage(pv);
+            pv.data = k0;
+            kk.onMessage(pv);
+            CHECK(rec.n == before + 8 && rec.e[before + 6].keycode == aa::AAK_NAVIGATION &&
+                  rec.e[before + 6].down == 1 && rec.locals == localsBefore + 1 && !strcmp(rec.appKey, "MAP"));
+            rec.n = before;
+            rec.apps = appsBefore;
+            rec.locals = localsBefore;
+        }
+        // An F controller: iDrive's map key is its NAV (iDrive's code 17), left to iDrive the same way.
+        {
+            Rec fr;
+            memset(&fr, 0, sizeof(fr));
+            evo::EvoKnob kf;
+            aa::ControllerCoding f = aa::defaultControllerCoding();
+            f.known = true;
+            f.gStyle = false;
+            kf.setCoding(f);
+            kf.attachForTest(evo::INPUT_FORWARD, &Rec::ev, &fr);
+            kf.setOwned(true);
+            kf.setHardKeyCallback(&Rec::local, &fr);
+            kf.setAppKeyCallback(&Rec::app, &fr);
+            kf.setMapToIdrive(true);
+            pv.data = k0;
+            kf.onMessage(pv);
+            pv.data = kNav;
+            kf.onMessage(pv);
+            pv.data = k0;
+            kf.onMessage(pv);
+            CHECK(fr.n == 0 && fr.apps == 0 && fr.locals == 1 && !strcmp(fr.localKey, "NAV"));
+            kf.setMapToIdrive(false);
+            pv.data = kNav;
+            kf.onMessage(pv);
+            pv.data = k0;
+            kf.onMessage(pv);
+            CHECK(fr.n == 2 && fr.e[0].keycode == aa::AAK_NAVIGATION && fr.apps == 1 && fr.locals == 1);
         }
         // An ignored controller instance must not change the state retained for status 7 (no information).
         const int beforeForeign = rec.n;
@@ -707,6 +929,275 @@ int main(int argc, char** argv) {
         tv.data = t1;
         kk.onMessage(tv);
         CHECK(rec.n == beforeHidden);  // AA not on screen: iDrive's
+        tv.data = t0;
+        kk.onMessage(tv);
+        // Track rocker 15.02.511: one byte read in 0..3, 0 released, 1 down, 2 up, 3 no information.
+        evo::VmostMsgView sv = tv;
+        sv.fkt = 0x511;
+        uint8_t st[5][1] = {{0}, {1}, {2}, {3}, {4}};
+        for (int v = 0; v < 5; ++v) {
+            sv.data = st[v];
+            CHECK(evo::decodeSearchSwitch(sv) == (v < 4 ? v : -1));
+        }
+        sv.data = st[2];
+        sv.op = 0x1;
+        CHECK(evo::decodeSearchSwitch(sv) == -1);
+        sv.op = 0xC;
+        sv.inst = 0x0C;
+        CHECK(evo::decodeSearchSwitch(sv) == -1);
+        sv.inst = 0x02;
+        sv.fkt = 0x512;
+        CHECK(evo::decodeSearchSwitch(sv) == -1);
+        sv.fkt = 0x511;
+        sv.len = 0;
+        CHECK(evo::decodeSearchSwitch(sv) == -1);
+        sv.len = 1;
+        CHECK(evo::decodeSearchSwitch(sv) == 2 && evo::decodeTelephoneButton(sv) == -1);
+        // Through EvoKnob, Android Auto hidden: with no track keys (the box unticked) the rocker stays with iDrive.
+        const int beforeRocker = rec.n;
+        sv.data = st[2];
+        kk.onMessage(sv);
+        sv.data = st[0];
+        kk.onMessage(sv);
+        CHECK(rec.n == beforeRocker);
+        // With them, while the car does not play the phone's music (Bluetooth, the route given back or lost): nothing.
+        kk.setTrackKeys(&musicPlays, nullptr);
+        g_musicPlays = false;
+        sv.data = st[2];
+        kk.onMessage(sv);
+        sv.data = st[0];
+        kk.onMessage(sv);
+        CHECK(rec.n == beforeRocker);
+        // While it plays: up, then released, is the next track; down the previous one; each a press and a release.
+        g_musicPlays = true;
+        sv.data = st[2];
+        kk.onMessage(sv);
+        CHECK(rec.n == beforeRocker);  // nothing at the push: iDrive skips at the release
+        sv.data = st[0];
+        kk.onMessage(sv);
+        CHECK(rec.n == beforeRocker + 2 && rec.e[beforeRocker].keycode == aa::AAK_MEDIA_NEXT &&
+              rec.e[beforeRocker].down == 1 && rec.e[beforeRocker + 1].keycode == aa::AAK_MEDIA_NEXT &&
+              rec.e[beforeRocker + 1].down == 0);
+        sv.data = st[1];
+        kk.onMessage(sv);
+        sv.data = st[0];
+        kk.onMessage(sv);
+        CHECK(rec.n == beforeRocker + 4 && rec.e[beforeRocker + 2].keycode == aa::AAK_MEDIA_PREVIOUS);
+        kk.setTrackKeys(nullptr, nullptr);
+        // With the track keys, the log tells what the wheel sends: the rocker's statuses, an error to a read, its
+        // other functions (not volume, not phone), and why a key was held back; each capped per run.
+        {
+            Rec wr;
+            memset(&wr, 0, sizeof(wr));
+            evo::EvoKnob kw;
+            kw.attachForTest(evo::INPUT_FORWARD, &Rec::ev, &wr);
+            kw.setOwned(true);
+            char path[] = "/tmp/entry-evo-wheel-XXXXXX";
+            const int fd = mkstemp(path);
+            CHECK(fd >= 0);
+            fflush(stdout);
+            const int console = dup(STDOUT_FILENO);
+            CHECK(console >= 0 && dup2(fd, STDOUT_FILENO) >= 0);
+            evo::VmostMsgView wv = sv;
+            uint8_t err[1] = {0x03}, other[5] = {1, 2, 3, 4, 5};
+            sv.data = st[2];
+            kw.onMessage(sv);  // track keys off: nothing logged
+            kw.setTrackKeys(&musicPlays, nullptr);
+            g_musicPlays = false;
+            kw.onMessage(sv);
+            sv.data = st[0];
+            kw.onMessage(sv);
+            wv.op = 0xF;
+            wv.data = err;
+            kw.onMessage(wv);
+            wv.op = 0xC;
+            wv.fkt = 0x514;
+            wv.len = 5;
+            wv.data = other;
+            kw.onMessage(wv);
+            wv.fkt = 0x401;
+            wv.len = 1;
+            kw.onMessage(wv);  // volume: not an other function
+            wv.fkt = 0x511;
+            wv.inst = 0x0C;
+            kw.onMessage(wv);  // centre console: not the wheel
+            // The centre console's skip buttons 15.0C.C07: their statuses and an error, capped at 12; nothing else
+            // of the centre console.
+            wv.fkt = 0xC07;
+            wv.data = st[2];
+            kw.onMessage(wv);
+            wv.op = 0xF;
+            wv.data = err;
+            kw.onMessage(wv);
+            wv.op = 0xC;
+            for (int i = 0; i < 20; ++i) {
+                wv.data = st[i % 2];
+                kw.onMessage(wv);
+            }
+            wv.fkt = 0xC05;
+            kw.onMessage(wv);
+            for (int i = 0; i < 40; ++i) {
+                sv.data = st[i % 2 ? 0 : 2];
+                kw.onMessage(sv);
+            }
+            fflush(stdout);
+            dup2(console, STDOUT_FILENO);
+            close(console);
+            std::string all;
+            char buf[512];
+            ssize_t got;
+            lseek(fd, 0, SEEK_SET);
+            while ((got = read(fd, buf, sizeof(buf))) > 0) {
+                all.append(buf, static_cast<size_t>(got));
+            }
+            close(fd);
+            unlink(path);
+            size_t statuses = 0, unsent = 0;
+            for (size_t at = 0; (at = all.find("track rocker: status", at)) != std::string::npos; ++at) {
+                ++statuses;
+            }
+            for (size_t at = 0; (at = all.find("not sent, the phone's music", at)) != std::string::npos; ++at) {
+                ++unsent;
+            }
+            CHECK(all.find("track rocker: status 2 (up), op 0xc") != std::string::npos);
+            CHECK(all.find("track rocker: status 0 (released), op 0xc") != std::string::npos);
+            CHECK(all.find("track rocker: WHEEL_NEXT not sent, the phone's music is not on the car's sound route") !=
+                  std::string::npos);
+            CHECK(all.find("steering wheel 15.02 function 0x511: error 0x03 from the car") != std::string::npos);
+            CHECK(all.find("steering wheel 15.02 function 0x514: op 0xc, 5 byte(s): 01 02 03 04\n") !=
+                  std::string::npos);
+            CHECK(all.find("function 0x401") == std::string::npos && all.find("-> AA") == std::string::npos);
+            CHECK(statuses == 16 && unsent == 16 && wr.n == 0);
+            CHECK(countOf(all, "centre console skip buttons 15.0c function 0xc07: status 2 (right), op 0xc\n") == 1);
+            CHECK(countOf(all, "centre console skip buttons 15.0c function 0xc07: error 3 (-), op 0xf\n") == 1);
+            CHECK(countOf(all, "centre console skip buttons") == 12 && all.find("0xc05") == std::string::npos);
+            kw.setTrackKeys(nullptr, nullptr);
+            g_musicPlays = true;
+            puts(
+                "PASS steering wheel log with the track keys: rocker statuses, errors, other functions, keys held "
+                "back, capped");
+        }
+        // The steering wheel's voice key ("voice" from the app's hook): the phone's Assistant, a
+        // press and a release of SEARCH, while the input goes to Android Auto and no call runs.
+        {
+            Rec vr;
+            memset(&vr, 0, sizeof(vr));
+            evo::EvoKnob kv;
+            kv.attachForTest(evo::INPUT_FORWARD, &Rec::ev, &vr);
+            kv.voiceKey();
+            CHECK(vr.n == 2 && vr.e[0].keycode == aa::AAK_SEARCH && vr.e[0].down == 1 &&
+                  vr.e[1].keycode == aa::AAK_SEARCH && vr.e[1].down == 0);
+            kv.setPhoneToIdrive(true);  // a call: the phone's keys are iDrive's
+            kv.voiceKey();
+            CHECK(vr.n == 2);
+            kv.setPhoneToIdrive(false);
+            kv.attachForTest(evo::INPUT_OBSERVE, &Rec::ev, &vr);  // input not forwarded
+            kv.voiceKey();
+            CHECK(vr.n == 2);
+        }
+        // iDrive's own skip decision ("skip next|prev" from the app's hook): on the rocker's terms, and
+        // through the gate both share: the same press never sent twice, the rocker silent once iDrive's has sent one.
+        {
+            Rec ir;
+            memset(&ir, 0, sizeof(ir));
+            evo::EvoKnob ki;
+            ki.attachForTest(evo::INPUT_FORWARD, &Rec::ev, &ir);
+            ki.setOwned(true);
+            char path[] = "/tmp/entry-evo-idrive-skip-XXXXXX";
+            const int fd = mkstemp(path);
+            CHECK(fd >= 0);
+            fflush(stdout);
+            const int console = dup(STDOUT_FILENO);
+            CHECK(console >= 0 && dup2(fd, STDOUT_FILENO) >= 0);
+            ki.idriveSkip(true);  // the track keys off (sound through Android Auto unticked): nothing
+            ki.setTrackKeys(&musicPlays, nullptr);
+            g_musicPlays = false;
+            ki.idriveSkip(true);  // the phone's music not on the car's route: nothing
+            CHECK(ir.n == 0);
+            g_musicPlays = true;
+            sv.data = st[0];
+            ki.onMessage(sv);  // the rocker's first status: the read
+            // The rocker first, then iDrive's decision for the same press: one key.
+            sv.data = st[2];
+            ki.onMessage(sv);
+            sv.data = st[0];
+            ki.onMessage(sv);
+            CHECK(ir.n == 2 && ir.e[0].keycode == aa::AAK_MEDIA_NEXT);
+            ki.idriveSkip(true);
+            CHECK(ir.n == 2);
+            // iDrive's decision for another key: a press and a release; from then on the rocker sends nothing.
+            ki.idriveSkip(false);
+            CHECK(ir.n == 4 && ir.e[2].keycode == aa::AAK_MEDIA_PREVIOUS && ir.e[2].down == 1 &&
+                  ir.e[3].keycode == aa::AAK_MEDIA_PREVIOUS && ir.e[3].down == 0);
+            for (int i = 0; i < 2; ++i) {
+                sv.data = st[i ? 2 : 1];
+                ki.onMessage(sv);
+                sv.data = st[0];
+                ki.onMessage(sv);
+            }
+            CHECK(ir.n == 4);
+            ki.idriveSkip(true);  // iDrive's own presses: each sent
+            CHECK(ir.n == 6 && ir.e[4].keycode == aa::AAK_MEDIA_NEXT && ir.e[5].down == 0);
+            ki.attachForTest(evo::INPUT_OBSERVE, &Rec::ev, &ir);
+            ki.idriveSkip(true);
+            CHECK(ir.n == 6);
+            ki.setTrackKeys(nullptr, nullptr);
+            fflush(stdout);
+            dup2(console, STDOUT_FILENO);
+            close(console);
+            std::string all;
+            char buf[512];
+            ssize_t got;
+            lseek(fd, 0, SEEK_SET);
+            while ((got = read(fd, buf, sizeof(buf))) > 0) {
+                all.append(buf, static_cast<size_t>(got));
+            }
+            close(fd);
+            unlink(path);
+            CHECK(countOf(all, "iDrive's skip: IDRIVE_NEXT not sent, sound through Android Auto is off\n") == 1);
+            CHECK(countOf(all,
+                          "iDrive's skip: IDRIVE_NEXT not sent, the phone's music is not on the car's sound "
+                          "route\n") == 1);
+            CHECK(countOf(all, "iDrive's skip: IDRIVE_NEXT not sent, the track rocker sent it ") == 1);
+            CHECK(countOf(all, "iDrive's skip: IDRIVE_NEXT not sent, input not forwarded to Android Auto\n") == 1);
+            CHECK(countOf(all, "-> AA IDRIVE_PREVIOUS code=") == 1 && countOf(all, "-> AA IDRIVE_NEXT code=") == 1);
+            CHECK(countOf(all, "(iDrive's own skip decision)\n") == 2);
+            CHECK(countOf(all, "-> AA WHEEL_NEXT code=") == 1 && countOf(all, "-> AA WHEEL_PREVIOUS") == 0);
+            CHECK(countOf(all,
+                          "track rocker: WHEEL_PREVIOUS not sent, nor any rocker key from now on: iDrive's own "
+                          "skip decision reaches the phone (this run)\n") == 1);
+            CHECK(countOf(all, "nor any rocker key") == 1);
+            puts(
+                "PASS iDrive's own skip decision: on the rocker's terms, one key per press with the rocker, the rocker "
+                "silent after it");
+        }
+    }
+    // The track rocker as iDrive's skip service reads it: the key at the release, the way it was pushed; nothing after
+    // a long push (iDrive seeks), after "no information", for a repeated status, or for the first status (a read).
+    {
+        evo::TrackRocker r;
+        CHECK(r.status(0, 50) == 0);  // the read at the start: released
+        CHECK(r.status(2, 100) == 0 && r.status(0, 300) == aa::AAK_MEDIA_NEXT);
+        CHECK(r.status(1, 1000) == 0 && r.status(0, 1999) == aa::AAK_MEDIA_PREVIOUS);
+        CHECK(r.status(2, 5000) == 0 && r.status(0, 5000 + evo::TrackRocker::kLongPressMs) == 0);  // held: no skip
+        CHECK(r.status(1, 7000) == 0 && r.status(2, 7100) == 0 && r.status(0, 7200) == aa::AAK_MEDIA_NEXT);
+        CHECK(r.status(2, 8000) == 0 && r.status(3, 8050) == 0 && r.status(0, 8100) == 0);     // no information
+        CHECK(r.status(2, 10000) == 0 && r.status(2, 10900) == 0 && r.status(0, 11000) == 0);  // a repeat: still held
+        CHECK(r.status(0, 11100) == 0 && r.status(-1, 11200) == 0);
+        CHECK(r.status(2, 0xFFFFFF00u) == 0 && r.status(0, 0x10) == aa::AAK_MEDIA_NEXT);  // the clock wraps
+        puts("PASS track rocker: next or previous at the release, nothing held 1 s, after no information or a repeat");
+        // Its last release, short or long, for the log of CarPlay's answers; none before the first push.
+        evo::TrackRocker q;
+        uint32_t at = 7;
+        CHECK(!q.lastRelease(&at) && at == 7);
+        CHECK(q.status(0, 50) == 0 && !q.lastRelease(&at));
+        CHECK(q.status(1, 100) == 0 && !q.lastRelease(&at));
+        CHECK(q.status(0, 300) == aa::AAK_MEDIA_PREVIOUS && q.lastRelease(&at) && at == 300);
+        CHECK(q.status(2, 1000) == 0 && q.status(0, 3000) == 0 && q.lastRelease(&at) && at == 3000);  // held long
+        CHECK(q.status(2, 4000) == 0 && q.status(3, 4100) == 0 && q.status(0, 4200) == 0 && q.lastRelease(&at) &&
+              at == 3000);  // a push cancelled by "no information": not a release
+        CHECK(q.lastRelease(nullptr));
+        puts("PASS track rocker: its last release kept, short or long, not after no information");
     }
     // Volume level, AudioMaster 20.00.C08 Status [PosX, PosY, value, min, max], and the Get that opens the filter.
     {

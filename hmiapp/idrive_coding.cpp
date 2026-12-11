@@ -13,6 +13,7 @@
 #include "../platform/car_series.hpp"
 #include "../platform/controller_layout.hpp"
 #include "../platform/driver_side.hpp"
+#include "../platform/nav_coding.hpp"
 #include "../platform/service_contract.hpp"
 #include "app_log.hpp"
 #include "posted_task.hpp"
@@ -56,14 +57,14 @@ typedef int (*GetRoleFn)(void* server);
 // iDrive's variant server and the two calls asked of it.
 class VariantServer {
 public:
-    VariantServer() : self_(nullptr), isSet_(nullptr), role_(nullptr) {}
+    VariantServer() : usage_(0), self_(nullptr), isSet_(nullptr), role_(nullptr) {}
     // False when HmiMain3D does not give it (logged when logMissing).
     bool find(bool logMissing = true) {
         GetUsageFn getUsage = reinterpret_cast<GetUsageFn>(dlsym(RTLD_DEFAULT, kGetUsage));
         UsageGetFn usageGet = reinterpret_cast<UsageGetFn>(dlsym(RTLD_DEFAULT, kUsageGet));
         if (getUsage && usageGet) {
-            const uintptr_t usage = getUsage();
-            self_ = usageGet(&usage);
+            usage_ = getUsage();
+            self_ = usageGet(&usage_);
         }
         void** vtable = self_ ? *reinterpret_cast<void***>(self_) : nullptr;
         const VtableSlot expected[] = {
@@ -87,6 +88,7 @@ public:
     int role() const { return role_(self_); }
 
 private:
+    uintptr_t usage_;  // Keep the usage handle alive for as long as self_ is used.
     void* self_;
     IsVariantSetFn isSet_;
     GetRoleFn role_;
@@ -186,8 +188,7 @@ bool writeDriverSide(const VariantServer& server) {
     const bool right = server.isSet(aa::kVariantRightHandDrive);
     if (left == right) {
         unlink(contract::kDriverSideFile);
-        alog("driver side: coding unclear (left %d, right %d): the vehicle file's side, or left", left ? 1 : 0,
-             right ? 1 : 0);
+        alog("driver side: coding unclear (left %d, right %d): left", left ? 1 : 0, right ? 1 : 0);
         return false;
     }
     const bool written = writeLine(contract::kDriverSideFile, aa::driverSideName(right));
@@ -208,12 +209,39 @@ bool writeSeries(const VariantServer& server) {
     const bool unknown = server.isSet(aa::kVariantSeriesUnknown);
     if (set != 1 || unknown) {
         unlink(contract::kSeriesFile);
-        alog("series: coding unclear (%u series set%s): the vehicle file's model, or iDrive", set,
-             unknown ? ", unknown set" : "");
+        alog("series: coding unclear (%u series set%s): iDrive", set, unknown ? ", unknown set" : "");
         return false;
     }
     const bool written = writeLine(contract::kSeriesFile, series);
     alog("series: %s%s", series, written ? "" : ", not written");
+    return written;
+}
+
+// The navigation variant, read as BMW's CarPlay reads it (nav_coding.hpp): the car's persistence library, which
+// HmiMain3D links and has set up for its own coding blocks (libhmicoding reads them the same way), asked for the
+// public key "coding/NAVIGATION". Only a read; only the variant's nibble is kept, the block is wiped.
+typedef int (*PclKeyReadDataFn)(unsigned int ldbid, const char* resource, unsigned int user, unsigned int seat,
+                                unsigned char* buffer, int size);
+const char kPclKeyReadData[] = "pclKeyReadData";
+
+bool writeNavigationCoding() {
+    PclKeyReadDataFn keyRead = reinterpret_cast<PclKeyReadDataFn>(dlsym(RTLD_DEFAULT, kPclKeyReadData));
+    unsigned char block[aa::kNavigationCodingRead];
+    memset(block, 0, sizeof(block));
+    const int size = keyRead ? keyRead(0, aa::kNavigationCodingKey, 0, 0, block, sizeof(block)) : -1;
+    const int variant = aa::navigationVariant(block, size);
+    memset(block, 0, sizeof(block));
+    if (variant < 0) {
+        unlink(contract::kNavigationFile);
+        alog("navigation coding: not read (%s, %d)", keyRead ? "persistence read" : "no persistence library", size);
+        return false;
+    }
+    char line[4];
+    snprintf(line, sizeof(line), "%d", variant);
+    const bool written = writeLine(contract::kNavigationFile, line);
+    alog("navigation coding: variant %d, %s%s", variant,
+         aa::factoryNavigation(variant) ? "BMW factory navigation" : "no BMW factory navigation",
+         written ? "" : ", not written");
     return written;
 }
 
@@ -224,6 +252,7 @@ bool writeIdriveCoding() {
     if (lookupRefused("coding", refusalLogged)) {
         return false;  // the files written before stay
     }
+    const bool navigation = writeNavigationCoding();  // not through the variant server: read even without it
     VariantServer server;
     if (!server.find()) {
         unlink(contract::kControllerFile);
@@ -236,7 +265,7 @@ bool writeIdriveCoding() {
     const bool brand = writeBrand(server);
     const bool side = writeDriverSide(server);
     const bool series = writeSeries(server);
-    return keys && brand && side && series;
+    return keys && brand && side && series && navigation;
 }
 
 DriveModePopup readDriveModePopup() {
@@ -250,6 +279,163 @@ DriveModePopup readDriveModePopup() {
     popup.forced = server.find(false) ? (server.isSet(kVariantForcedPopup) ? 1 : 0) : -1;
     alog("iDrive driving mode popup: setting %s, forced by coding %s", readText(popup.setting), readText(popup.forced));
     return popup;
+}
+
+namespace {
+// HmiMain3D's exported names (nm -D on the G20's copy): the instance cache's two steps for CHmiInputManager, as for the
+// variant server above, and the two member functions (this in r0, then the arguments).
+const char kInputGetUsage[] = "_ZN9hmiplugin3getI16CHmiInputManagerEENS_25CPluginInstanceCacheUsageIT_EEv";
+const char kInputUsageGet[] = "_ZNK9hmiplugin25CPluginInstanceCacheUsageI16CHmiInputManagerE3getEv";
+const char kEnableTouchDevice[] = "_ZN16CHmiInputManager17enableTouchDeviceEb12ETouchDevice";
+const char kIsTouchDeviceEnabled[] = "_ZN16CHmiInputManager20isTouchDeviceEnabledE12ETouchDevice";
+const unsigned kVariantCidSpeedLock = 0x5389;  // the screen's speed lock (CTouchService::onSpeedLockChanged)
+}  // namespace
+
+IdriveTouchSwitch findTouchSwitch() {
+    IdriveTouchSwitch sw = {nullptr, nullptr, nullptr, -1};
+    static bool refusalLogged = false;
+    if (lookupRefused("touchscreen switch", refusalLogged)) {
+        return sw;  // nothing found: iDrive's touch is left as it is
+    }
+    GetUsageFn getUsage = reinterpret_cast<GetUsageFn>(dlsym(RTLD_DEFAULT, kInputGetUsage));
+    UsageGetFn usageGet = reinterpret_cast<UsageGetFn>(dlsym(RTLD_DEFAULT, kInputUsageGet));
+    if (getUsage && usageGet) {
+        const uintptr_t usage = getUsage();
+        sw.manager = usageGet(&usage);
+    }
+    sw.enable = reinterpret_cast<void (*)(void*, bool, int)>(dlsym(RTLD_DEFAULT, kEnableTouchDevice));
+    sw.isEnabled = reinterpret_cast<bool (*)(void*, int)>(dlsym(RTLD_DEFAULT, kIsTouchDeviceEnabled));
+    VariantServer server;
+    sw.speedLockCoded = server.find(false) ? (server.isSet(kVariantCidSpeedLock) ? 1 : 0) : -1;
+    alog("iDrive touchscreen switch: %s, %s; speed lock coding (0x5389) %s",
+         sw.manager ? "manager found" : "no manager",
+         sw.enable && sw.isEnabled ? "its functions found" : "its functions missing", readText(sw.speedLockCoded));
+    return sw;
+}
+
+namespace {
+// The exported names (nm -D, software 202111011321): the thread's proc unit (libhmicom, from iDrive's instance cache),
+// CHmiProcUnit's two member functions, which the vtables of HmiMain3D's proc units (CHmiAppProcUnit, CHmiICProcUnit)
+// hold at slots 9 and 10, and the events' groups (HmiMain3D, 2 bytes each, set by its start-up code); for the steering
+// wheel's keys, CHmiMFLControllerEvent's vtable too, whose address point (past the offset to top and the type info)
+// every such event carries; and iDrive's voice dialog listener of those keys: its singleton's pointer and its function
+// (with the Thumb bit, as CDevControllerInteraction::init registers it).
+const char kGetHmiProcUnit[] = "_Z14getHmiProcUnitv";
+const char kDoRegisterEvent[] = "_ZN12CHmiProcUnit15doRegisterEventEPvM15CDelegateTargetFvPK9CHmiEventEtt";
+const char kDoUnregisterEvent[] = "_ZN12CHmiProcUnit17doUnregisterEventEPvM15CDelegateTargetFvPK9CHmiEventEtt";
+const char kSkipEventGroup[] = "_ZN13CHmiSkipEvent10EVENTGROUPE";
+const char kMflEventGroup[] = "_ZN22CHmiMFLControllerEvent10EVENTGROUPE";
+const char kMflEventVtable[] = "_ZTV22CHmiMFLControllerEvent";
+const char kDialogKeysInstance[] = "_ZN16TDeviceSingletonIN6Speech25CDevControllerInteractionEE11s_pInstanceE";
+const char kDialogKeysListener[] = "_ZN6Speech25CDevControllerInteraction20onMFLControllerEventEPK9CHmiEvent";
+const unsigned kDoRegisterSlot = 9;
+const unsigned kDoUnregisterSlot = 10;
+typedef void* (*GetProcUnitFn)();
+SkipHook g_skipHook;
+SkipHook g_voiceKeyHook;
+DialogKeyListener g_dialogKeys;  // iDrive's thread only, once armed
+
+// The proc unit a hook was registered on, as found then.
+struct ProcUnitAccess {
+    void* unit;
+    EventListenerFn reg;
+    EventListenerFn unreg;
+    uint16_t group;
+};
+
+// A listener of that group of events on this thread's proc unit. `what` names it in the one line logged. access, if
+// given, is filled once it is registered.
+bool armHook(SkipHook& hook, const char* what, const char* groupSymbol, const char* eventName, SkipCallback callback,
+             EventDecode decode, ProcUnitAccess* access = nullptr) {
+    GetProcUnitFn getUnit = reinterpret_cast<GetProcUnitFn>(dlsym(RTLD_DEFAULT, kGetHmiProcUnit));
+    const uint16_t* const group = static_cast<const uint16_t*>(dlsym(RTLD_DEFAULT, groupSymbol));
+    void* const unit = getUnit ? getUnit() : nullptr;
+    void** const vtable = unit ? *static_cast<void***>(unit) : nullptr;
+    const VtableSlot expected[] = {
+        {static_cast<int>(kDoRegisterSlot), dlsym(RTLD_DEFAULT, kDoRegisterEvent)},
+        {static_cast<int>(kDoUnregisterSlot), dlsym(RTLD_DEFAULT, kDoUnregisterEvent)},
+    };
+    const char* why = !getUnit                                ? "getHmiProcUnit not found"
+                      : !unit                                 ? "no proc unit on this thread"
+                      : !group || !*group                     ? "the event's group not found"
+                      : !vtableSlotsHold(vtable, expected, 2) ? "the proc unit's vtable is another layout"
+                                                              : nullptr;
+    if (!why && !hook.arm(unit, reinterpret_cast<EventListenerFn>(vtable[kDoRegisterSlot]),
+                          reinterpret_cast<EventListenerFn>(vtable[kDoUnregisterSlot]), *group, callback, decode)) {
+        why = "already registered";
+    }
+    if (why) {
+        alog("%s: not registered, %s", what, why);
+        return false;
+    }
+    alog("%s: registered, %s group 0x%x on proc unit %p", what, eventName, static_cast<unsigned>(*group), unit);
+    if (access) {
+        access->unit = unit;
+        access->reg = reinterpret_cast<EventListenerFn>(vtable[kDoRegisterSlot]);
+        access->unreg = reinterpret_cast<EventListenerFn>(vtable[kDoUnregisterSlot]);
+        access->group = *group;
+    }
+    return true;
+}
+}  // namespace
+
+bool armSkipHook(SkipCallback callback) {
+    static bool refusalLogged = false;
+    if (lookupRefused("skip hook", refusalLogged)) {
+        return false;
+    }
+    return armHook(g_skipHook, "iDrive skip hook", kSkipEventGroup, "CHmiSkipEvent", callback, &skipReason);
+}
+
+void disarmSkipHook() {
+    if (g_skipHook.disarm()) {
+        alog("iDrive skip hook: taken off");
+    }
+}
+
+bool armVoiceKeyHook(SkipCallback callback) {
+    static bool refusalLogged = false;
+    if (lookupRefused("voice key hook", refusalLogged)) {
+        return false;
+    }
+    const char* const vtable = static_cast<const char*>(dlsym(RTLD_DEFAULT, kMflEventVtable));
+    if (!vtable) {
+        alog("steering wheel voice key: not registered, CHmiMFLControllerEvent's vtable not found");
+        return false;
+    }
+    mflEventVptr() = vtable + 2 * sizeof(void*);  // the offset to top, the type info, then the functions
+    ProcUnitAccess access = {nullptr, nullptr, nullptr, 0};
+    if (!armHook(g_voiceKeyHook, "steering wheel voice key", kMflEventGroup, "CHmiMFLControllerEvent", callback,
+                 &voiceKeyEvent, &access)) {
+        return false;
+    }
+    // Its proc unit is a CHmiProcUnit (armHook checked its vtable): its dispatcher where that class's code has it.
+    void* const* const instance = static_cast<void* const*>(dlsym(RTLD_DEFAULT, kDialogKeysInstance));
+    void* const listener = dlsym(RTLD_DEFAULT, kDialogKeysListener);
+    if (!g_dialogKeys.set(access.unit, access.reg, access.unreg,
+                          static_cast<const char*>(access.unit) + kProcUnitDispatcherOffset, access.group, instance,
+                          reinterpret_cast<uintptr_t>(listener))) {
+        alog(
+            "steering wheel voice key: iDrive's voice dialog listener not found (%s, %s): the key "
+            "stays iDrive's",
+            instance ? "singleton" : "no singleton", listener ? "function" : "no function");
+        return true;
+    }
+    alog(
+        "steering wheel voice key: iDrive's voice dialog listener %p, its singleton %p (for now), set "
+        "aside at a press with Android Auto on screen",
+        listener, *instance);
+    return true;
+}
+
+int voiceKeyDialogAtPress(bool aaOnScreen) {
+    return g_dialogKeys.onPress(aaOnScreen);
+}
+
+void disarmVoiceKeyHook() {
+    if (g_voiceKeyHook.disarm()) {
+        alog("steering wheel voice key: taken off");
+    }
 }
 
 }  // namespace app

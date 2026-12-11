@@ -3,8 +3,8 @@
 """iDrive's per-thread lookups stay behind the posted-task guard (hmiapp/posted_task.hpp).
 
 hmiplugin::get<...>() and HmiMain3D's instance cache only work outside the app's posted tasks. The app asks them in one
-place, hmiapp/idrive_coding.cpp, whose two entry points refuse to run inside a posted task; and the app's runnables run
-marked. A lookup added anywhere else, or the guard or the marking dropped, fails here before it reaches a car.
+place, hmiapp/idrive_coding.cpp, whose four entry points refuse to run inside a posted task; and the app's runnables
+run marked. A lookup added anywhere else, or the guard or the marking dropped, fails here before it reaches a car.
 """
 
 import re
@@ -12,7 +12,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-LOOKUP = re.compile(r"_ZN9hmiplugin|_ZNK9hmiplugin")  # hmiplugin::get, its cache and usage objects
+# hmiplugin::get, its cache and usage objects; getHmiProcUnit(), the thread's proc unit from the same cache
+LOOKUP = re.compile(r"_ZN9hmiplugin|_ZNK9hmiplugin|_Z14getHmiProcUnitv")
 HOME = "hmiapp/idrive_coding.cpp"
 
 
@@ -31,10 +32,16 @@ def main():
     home = (ROOT / HOME).read_text(encoding="utf-8")
     if '#include "posted_task.hpp"' not in home:
         problems.append(f"{HOME} does not include posted_task.hpp")
-    for signature in ("bool writeIdriveCoding() {", "DriveModePopup readDriveModePopup() {"):
+    for signature in (
+        "bool writeIdriveCoding() {",
+        "DriveModePopup readDriveModePopup() {",
+        "IdriveTouchSwitch findTouchSwitch() {",
+        "bool armSkipHook(SkipCallback callback) {",
+    ):
         body = entry_body(home, signature) if signature in home else ""
         guard = body.find("lookupRefused(")
-        first_lookup = min([i for i in (body.find("VariantServer"), body.find("readPopupSetting(")) if i >= 0] or [-1])
+        lookups = (body.find("VariantServer"), body.find("readPopupSetting("), body.find("dlsym("))
+        first_lookup = min([i for i in lookups if i >= 0] or [-1])
         if guard < 0 or (first_lookup >= 0 and first_lookup < guard):
             problems.append(f"{HOME}: {signature[:-2]} does not refuse a posted task before its lookups")
     framework = (ROOT / "hmiapp/bmw_framework.cpp").read_text(encoding="utf-8")

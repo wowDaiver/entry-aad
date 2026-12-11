@@ -262,10 +262,20 @@ int main() {
     }
     {  // Hard keys iDrive acts on: the picture steps aside, the phone is told NATIVE
         onScreen(app, true);
-        evo::ServiceApp::hardKey("NAV", &app);  // an Android Auto app: not this callback's business
+        evo::ServiceApp::hardKey("MEDIA", &app);  // an Android Auto app: not this callback's business
         assert(app.focus && !app.pendingFocus);
         evo::ServiceApp::hardKey("MENU", &app);
         assert(!app.focus && app.pendingFocus == 2);
+        // iDrive's map key, left to iDrive only while the BMW navigation guides (MAP on a G controller, NAV on an F
+        // one): iDrive opens its map, the picture steps aside as for MENU.
+        const char* const mapKeys[] = {"MAP", "NAV"};
+        for (unsigned i = 0; i < sizeof(mapKeys) / sizeof(mapKeys[0]); ++i) {
+            app.focus = true;
+            app.pendingFocus = 0;
+            onScreen(app, true);
+            evo::ServiceApp::hardKey(mapKeys[i], &app);
+            assert(!app.focus && app.pendingFocus == 2);
+        }
         app.focus = true;
         app.pendingFocus = 0;
         onScreen(app, false);
@@ -288,6 +298,27 @@ int main() {
         app.asking = true;
         evo::ServiceApp::command(hide, &app);
         assert(!app.focus && !app.asking && app.pendingFocus == 2);
+        app.focus = true;
+        app.pendingFocus = 0;
+        // The phone asks for the screen as soon as its video starts, while it waits aside: it goes on waiting. Only
+        // the app's "show" ends the wait, so a hard key afterwards leaves Android Auto aside, not waiting (#203).
+        app.focus = false;
+        app.asking = true;
+        evo::ServiceApp::videoFocus(true, 0, &app);
+        assert(!app.focus && app.asking);
+        evo::ServiceApp::videoFocus(false, 0, &app);  // its "exit to car" icon while waiting: still waiting
+        assert(!app.focus && app.asking);
+        evo::ServiceApp::command(show, &app);
+        assert(app.focus && !app.asking);
+        app.pendingFocus = 0;
+        onScreen(app, true);
+        evo::ServiceApp::hardKey("MENU", &app);
+        assert(!app.focus && !app.asking && app.pendingFocus == 2);
+        evo::ServiceApp::videoFocus(true, 0, &app);  // no wait any more: the phone's request shows it, as before
+        assert(app.focus && !app.asking);
+        evo::ServiceApp::videoFocus(false, 0, &app);
+        assert(!app.focus);
+        onScreen(app, false);
         app.focus = true;
         app.pendingFocus = 0;
         app.awaitShow = false;  // the rest of this test: a service that shows by itself

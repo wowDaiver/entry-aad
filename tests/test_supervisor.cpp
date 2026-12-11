@@ -20,7 +20,8 @@ int dbusAlpsUid = 1011;    // the user D-Bus gives for org.alps.evolution (-1: n
 bool alpsUnderUid = true;  // the Alps library is found among that user's processes
 std::vector<int> openedUids;
 bool failUuid = false, failConfig = false, videoGone = true, liveLink = false, failRead = false;
-int uuidStatus = 0;  // non-zero: the stack's answer to the next UUID writes (4: not ready yet, #97)
+bool refuseDisconnect = false;  // the disconnection request cannot be sent
+int uuidStatus = 0;             // non-zero: the stack's answer to the next UUID writes (4: not ready yet, #97)
 bool flipKnown = true;
 // The phone of a lost session, as on the car: while our Android Auto UUID is on the slot, it reconnects kPhoneBackMs
 // after a disconnection, phoneReturns more times. lateWrites: results of the next UUID writes, which reach the stack
@@ -158,6 +159,9 @@ int AlpsSppLink::registerUuidPayload(const std::vector<uint8_t>& payload, int) {
 }
 bool AlpsSppLink::requestSppDisconnect() {
     assert(started == testSlot);
+    if (refuseDisconnect) {
+        return false;  // the request could not be sent
+    }
     ++disconnects;
     simulated.state = 1;
     simulated.transportState = 0;
@@ -467,7 +471,8 @@ static void phoneBackCases(const std::vector<uint8_t>& generic) {
     liveLink = false;
     assert(chdir(cwd) == 0 && rmdir(dir) == 0);
 }
-// Which slot a start takes: 5 while it is free, 0 where 5 is not available, none while 5 is in use.
+// Which slot a start takes: 5 while it is free or only held on its generic pair, 0 where 5 is not available, none while
+// 5 is in use.
 static void slotCases(const std::vector<uint8_t>& bmw, const std::vector<uint8_t>& generic) {
     const std::vector<uint8_t> aa = aaPayload();
     evo::SppSlotSnapshot s;
@@ -479,11 +484,18 @@ static void slotCases(const std::vector<uint8_t>& bmw, const std::vector<uint8_t
     s.transportState = 4;
     assert(evo::spareSlotOffer(true, s, aa) == evo::kSlotAbsent);  // started otherwise than slot 0 is
     s.transportState = 0;
-    s.connected = true;
-    assert(evo::spareSlotOffer(true, s, aa) == evo::kSlotBusy);
+    s.connected = true;  // a device on the generic pair (#203): its link is dropped, then the slot taken
+    assert(evo::spareSlotOffer(true, s, aa) == evo::kSlotHeld);
     s.connected = false;
     s.state = 2;
+    assert(evo::spareSlotOffer(true, s, aa) == evo::kSlotHeld);
+    s.uuidPayload = s.transportUuidPayload = bmw;  // connected to someone else's pair: left alone
     assert(evo::spareSlotOffer(true, s, aa) == evo::kSlotBusy);
+    s.uuidPayload = generic;  // copies that disagree
+    assert(evo::spareSlotOffer(true, s, aa) == evo::kSlotBusy);
+    s.uuidPayload = s.transportUuidPayload = aa;  // our own link: the restore's business
+    assert(evo::spareSlotOffer(true, s, aa) == evo::kSlotBusy);
+    s.uuidPayload = s.transportUuidPayload = generic;
     s.state = 1;
     s.uuidPayload = s.transportUuidPayload = aa;  // ours already: never a second Android Auto record on slot 0
     assert(evo::spareSlotOffer(true, s, aa) == evo::kSlotBusy);
@@ -527,6 +539,32 @@ static void slotCases(const std::vector<uint8_t>& bmw, const std::vector<uint8_t
     spare.uuidPayload = spare.transportUuidPayload = bmw;
     assert(preflight(reader, checked) && checked.instance == 0);
     assert(uuidWrites + configWrites + disconnects == writes);  // a preflight only reads
+    // Slot 5 held by a device on its generic pair (#203: the phone, within 4 s of a stop): that link is dropped, and
+    // the slot taken once idle. Nothing else is written.
+    const unsigned savedSlot = testSlot;
+    const evo::SppSlotSnapshot savedSimulated = simulated, savedSpare = spare;
+    testSlot = 5;
+    simulated = evo::SppSlotSnapshot();
+    simulated.state = 2;
+    simulated.transportState = 1;
+    simulated.connected = true;
+    simulated.uuidPayload = simulated.transportUuidPayload = generic;
+    spare = savedSimulated;  // slot 0, idle with the BMW Apps pair
+    const evo::SppSlotSnapshot held = simulated;
+    const unsigned drops = disconnects;
+    assert(preflight(reader, checked) && checked.instance == 5 && checked.uuid == generic && simulated.idle());
+    assert(disconnects == drops + 1 && uuidWrites + configWrites + disconnects == writes + 1);
+    // The stack does not take the request: refused, tried again later.
+    simulated = held;
+    refuseDisconnect = true;
+    assert(!preflight(reader, checked) && disconnects == drops + 1 && !simulated.idle());
+    refuseDisconnect = false;
+    // Connected to another pair: someone else's link, left alone.
+    simulated.uuidPayload = simulated.transportUuidPayload = bmw;
+    assert(!preflight(reader, checked) && disconnects == drops + 1);
+    testSlot = savedSlot;
+    simulated = savedSimulated;
+    spare = savedSpare;
     // The journal takes slot 5 and slot 0, nothing else.
     Baseline b;
     b.pid = 123;
@@ -686,6 +724,27 @@ static void compatSlotCases(const std::vector<uint8_t>& bmw, const std::vector<u
     text = compatOutput();
     assert(reported(text, "@ok|alps|SPP 0"));
 }
+// --compat says whether the car has BMW's factory navigation once the iDrive app has read its coding
+// (nav_coding.hpp); before that, nothing is said.
+static void compatNavigationCases() {
+    char path[96];
+    snprintf(path, sizeof(path), "/tmp/entry-aa-compat-navigation-%d", int(getpid()));
+    evo::navigationFilePath() = path;
+    unlink(path);
+    std::string text = compatOutput();
+    assert(text.find("|navigation|") == std::string::npos);
+    FILE* f = fopen(path, "w");
+    assert(f && fputs("0\n", f) >= 0 && fclose(f) == 0);
+    text = compatOutput();
+    assert(reported(text,
+                    "@info|navigation|no BMW factory navigation (coding variant 0): if the position drifts, tick Use "
+                    "the phone's GPS"));
+    f = fopen(path, "w");
+    assert(f && fputs("6\n", f) >= 0 && fclose(f) == 0);
+    text = compatOutput();
+    assert(reported(text, "@info|navigation|BMW factory navigation (coding variant 6)"));
+    assert(unlink(path) == 0);
+}
 int main() {
     const uint8_t generic[] = {1, 0x11, 1, 1, 0x11, 1};
     const std::vector<uint8_t> genericPair(generic, generic + 6);
@@ -726,8 +785,10 @@ int main() {
     advertisementCases();
     compatBluetoothCases();
     compatSlotCases(bmw, genericPair);
+    compatNavigationCases();
     puts(
         "PASS supervisor: actual BMW and generic preflight, exact child snapshot, saved pairs reloaded/restored, "
         "partial failures and busy/third-party refusals, slot 5 with slot 0 left to BMW Apps, a phone back on the "
-        "slot during the restore, Bluetooth points of the check for wireless only and on the slot a start takes");
+        "slot during the restore, Bluetooth points of the check for wireless only and on the slot a start takes, "
+        "the car's factory navigation once the app read it");
 }

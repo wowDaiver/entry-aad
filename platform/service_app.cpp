@@ -267,13 +267,14 @@ void ServiceApp::audioButton(void* user) {
     }
     const bool muted = a->volume.muted();
     pthread_mutex_unlock(&a->mu);
+    a->carAudio.audioButton();  // outside mu: CarAudio takes its own lock only
     ELOG("ServiceApp", "audio knob: %s, as iDrive", muted ? "muted" : "sound back");
 }
 
-// Hard key iDrive acts on (MENU and OPTION, COM during a call; not forwarded to the phone): the picture steps aside at
-// once, so the result does not depend on timing (observed on the car otherwise: iDrive sometimes came back,
-// sometimes not). If iDrive stays on the blank Android Auto page the iDrive app opens its main menu. The Android
-// Auto row brings the phone back.
+// Hard key iDrive acts on (MENU and OPTION, COM during a call, the map key while the BMW navigation guides; not
+// forwarded to the phone): the picture steps aside at once, so the result does not depend on timing (observed on the
+// car otherwise: iDrive sometimes came back, sometimes not). If iDrive stays on the blank Android Auto page the iDrive
+// app opens its main menu. The Android Auto row brings the phone back.
 // A key file for the iDrive app: one line, renamed into place so it is never read half written; its time is the
 // file's own.
 static void writeKeyFile(const char* path, const char* word, const char* name) {
@@ -289,8 +290,9 @@ void ServiceApp::hardKey(const char* name, void* user) {
     // from iDrive raising one of its screens by itself (its radio page, when the tuner follows the station, #138).
     writeKeyFile(contract::kHardKeyFile, "hardkey", name);
     // OPTION opens the Android Auto menu of the iDrive app (Stop, start automatically): see the app's hold logic.
-    // NAV, MAP and MEDIA always go to Android Auto (appKey); COM reaches here only during a call.
-    static const char* const leave[] = {"MENU", "COM", "OPTIONS"};
+    // MEDIA always goes to Android Auto (appKey); COM reaches here only during a call, and MAP or NAV only as iDrive's
+    // map key while the BMW navigation guides (EvoKnob::setMapToIdrive): iDrive opens its map, as it leaves CarPlay.
+    static const char* const leave[] = {"MENU", "COM", "OPTIONS", "MAP", "NAV"};
     bool match = false;
     for (unsigned i = 0; i < sizeof(leave) / sizeof(leave[0]); ++i) {
         if (!strcmp(name, leave[i])) {
@@ -352,7 +354,8 @@ void ServiceApp::mediaKey(unsigned state, void* user) {
     pthread_mutex_unlock(&a->mu);
 }
 
-// Commands from the iDrive app (service mode): show, hide, await, drivemode, popup, gear, pdc, call, daynight, quit.
+// Commands from the iDrive app (service mode): show, hide, await, drivemode, popup, gear, pdc, call, daynight, skip,
+// quit.
 void ServiceApp::command(const ControlCommand& c, void* user) {
     ServiceApp* a = static_cast<ServiceApp*>(user);
     pthread_mutex_lock(&a->mu);
@@ -420,8 +423,17 @@ void ServiceApp::command(const ControlCommand& c, void* user) {
              c.arg ? "left to iDrive" : "to Android Auto");
     }
     pthread_mutex_unlock(&a->mu);
+    if (c.verb == "call") {
+        a->carAudio.callChanged(c.arg != 0);  // outside mu: CarAudio takes its own lock only; no speech route in a call
+    }
     if (c.verb == "daynight") {
         a->applyDayNight(c.arg, "iDrive app");
+    }
+    if (c.verb == "skip" && a->knob) {  // outside mu: the knob's gate has its own lock
+        a->knob->idriveSkip(c.arg == kSkipNext);
+    }
+    if (c.verb == "voice" && a->knob) {  // likewise
+        a->knob->voiceKey();
     }
     if (c.verb == "quit") {
         *a->quit_ = 1;
@@ -437,21 +449,32 @@ void ServiceApp::applyDayNight(int v, const char* src) {
          v == 2 ? "dark" : "light");
 }
 
+// The phone asks for the screen (projected) or gives it back to the car (native, its "exit to car" icon). A phone that
+// waits aside for the iDrive app's "show" asks for the screen as soon as its video starts: it goes on waiting, and the
+// app's "show" gives it the screen once iDrive is on the app's blank page. Shown by the phone's request instead,
+// Android Auto came up over whatever iDrive showed, which may refuse the blank page (iDrive's touch then stayed on
+// under it, #266), and the wait was never over: the next hard key left it waiting, and the app brought it back 2 s
+// later (#203).
 void ServiceApp::videoFocus(bool projected, uint32_t reason, void* user) {
     ServiceApp* a = static_cast<ServiceApp*>(user);
     pthread_mutex_lock(&a->mu);
-    if (a->focus != projected) {
+    const bool focus = projected && !a->asking;
+    if (a->focus != focus) {
         a->mediaPress.cancel();
         unlink(contract::kMediaRecallFile);
     }
-    a->focus = projected;
+    a->focus = focus;
+    const bool kept = projected && !focus;
     pthread_mutex_unlock(&a->mu);
-    ELOG("ServiceApp", "video focus=%s reason=%u", projected ? "AA" : "BMW", reason);
+    ELOG("ServiceApp", "video focus=%s reason=%u%s", projected ? "AA" : "BMW", reason,
+         kept ? " (kept aside for the iDrive app's \"show\")" : "");
 }
 
 // Phone opened/closed the car mic (Assistant). Session thread: non-blocking.
 void ServiceApp::micRequest(bool open, void* user) {
-    static_cast<ServiceApp*>(user)->mic.request(open);
+    ServiceApp* a = static_cast<ServiceApp*>(user);
+    a->mic.request(open);
+    a->carAudio.microphone(open);  // its voice for the speech route: only a session with the box's sinks uses it
     ELOG("ServiceApp", "phone: microphone %s", open ? "open" : "closed");
 }
 
@@ -466,10 +489,26 @@ void ServiceApp::navStatus(uint16_t msgId, const uint8_t* body, size_t len, void
     evo::kombi::MostHud::onNavStatus(msgId, body, len, &a->kombiMost);  // F-series cluster over MOST
 }
 
+// The phone starts guiding while the BMW navigation guides (session thread, never blocks): the BMW guidance is stopped
+// for it by the arrows' watch, as iDrive stops it for CarPlay, unless the bmw-guidance-keep file is there.
+bool ServiceApp::bmwGuidanceStop(void* user) {
+    return static_cast<ServiceApp*>(user)->kombi.stopBmwGuidance();
+}
+
+void ServiceApp::audioLoss(void* user) {
+    static_cast<ServiceApp*>(user)->session.postAudioLoss();
+}
+
+void ServiceApp::mediaMetadata(const aa::MediaMetadata& m, void* user) {
+    static_cast<ServiceApp*>(user)->carPlaySource.setTrack(m);  // shown while the music is on the route
+}
+
 void ServiceApp::ended(void* user) {
     ServiceApp* a = static_cast<ServiceApp*>(user);
     // No stop()/join here: this callback runs on the AA session thread.
     a->mic.request(false);
+    a->carAudio.sessionEnded();       // what the car gave the phone's sound is given back
+    a->carPlaySource.sessionEnded();  // CARPLAY's own track details back, if ours were shown
     a->kombi.onSessionEnded();
     a->kombiMost.onSessionEnded();
     const bool goodbye = a->session.phoneSaidGoodbye();

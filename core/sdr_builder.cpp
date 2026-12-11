@@ -150,8 +150,8 @@ bool tuneVideoConfig(const pb::Field& config, Bytes& out, const DisplayPlan& dis
 
 SdrIdentity::SdrIdentity()
     : carMake("BMW"),
-      // No model name is stored on the head unit, only its series (car_series.hpp): "iDrive" until the coding or the
-      // vehicle file gives one.
+      // No model name is stored on the head unit, only its series (car_series.hpp): "iDrive" until the coding gives
+      // one.
       carModel("iDrive"),
       carYear("2019"),
       // The phone keeps its per-car settings under this id: never change it.
@@ -175,49 +175,6 @@ bool validCarModel(const std::string& s) {
             return false;
         }
     }
-    return true;
-}
-
-bool validCarYear(const std::string& s) {
-    bool ok = s.size() == 4 && (s[0] == '1' || s[0] == '2');
-    for (size_t i = 1; ok && i < 4; ++i) {
-        ok = s[i] >= '0' && s[i] <= '9';
-    }
-    return ok;
-}
-
-bool SdrIdentity::loadVehicleFile(const char* path) {
-    FILE* file = fopen(path, "r");
-    if (!file) {
-        return false;
-    }
-    char text[64];
-    while (fgets(text, sizeof(text), file)) {
-        std::string line(text);
-        while (!line.empty() && (line[line.size() - 1] == '\n' || line[line.size() - 1] == '\r')) {
-            line.erase(line.size() - 1);
-        }
-        if (line.compare(0, 6, "model=") == 0 && validCarModel(line.substr(6))) {
-            carModel = line.substr(6);
-        } else if (line.compare(0, 5, "year=") == 0 && validCarYear(line.substr(5))) {
-            carYear = line.substr(5);
-        } else if (line.compare(0, 5, "side=") == 0) {
-            const std::string side = line.substr(5);
-            if (side == "right") {
-                driverPosition = DriverPosition::kRight;
-            } else if (side == "left") {
-                driverPosition = DriverPosition::kLeft;
-            }
-        } else if (line.compare(0, 5, "fuel=") == 0) {
-            const std::string kind = line.substr(5);
-            if (kind == "diesel") {
-                fuel = FuelType::kDiesel;
-            } else if (kind == "petrol") {
-                fuel = FuelType::kUnleaded;
-            }
-        }
-    }
-    fclose(file);
     return true;
 }
 
@@ -246,7 +203,7 @@ std::vector<uint8_t> buildServiceDiscovery(const uint8_t* base, size_t baseLen, 
     return out;
 }
 
-bool declareFuel(std::vector<uint8_t>& sdr, FuelType fuel) {
+bool declareFuel(std::vector<uint8_t>& sdr, FuelType fuel, bool fromCar) {
     bool changed = false;
     const bool ok = rewriteChannel(
         sdr, channel::kSensors,
@@ -267,7 +224,8 @@ bool declareFuel(std::vector<uint8_t>& sdr, FuelType fuel) {
         },
         changed);
     if (ok && changed) {
-        printf("[SDR] sensor source: fuel %s, no EV connector\n", fuel == FuelType::kDiesel ? "diesel" : "petrol");
+        const char* name = fuel == FuelType::kDiesel ? "diesel" : fuel == FuelType::kElectric ? "electric" : "petrol";
+        printf("[SDR] sensor source: fuel %s%s, no EV connector\n", name, fromCar ? " (read in the car)" : "");
     }
     return ok && changed;
 }
@@ -377,16 +335,18 @@ void setDiscoveryTrim(DiscoveryTrim trim) {
     g_trim = trim;
 }
 
-std::vector<uint8_t> buildCarServiceDiscovery(const uint8_t* base, size_t baseLen, const char* vehicleFile,
-                                              const char* softwareVersion, const DisplayPlan& display, const char* make,
-                                              DriverPosition codedSide, const char* codedModel) {
+std::vector<uint8_t> buildCarServiceDiscovery(const uint8_t* base, size_t baseLen, const char* softwareVersion,
+                                              const DisplayPlan& display, const char* make, DriverPosition codedSide,
+                                              const char* codedModel, bool audioOverAa, const FuelType* carFuel,
+                                              uint32_t carSensors) {
     SdrIdentity identity;
-    identity.driverPosition = codedSide;  // before the file, whose "side=" and "model=" win
+    identity.driverPosition = codedSide;
     if (codedModel && validCarModel(codedModel)) {
         identity.carModel = codedModel;
     }
-    if (vehicleFile) {
-        identity.loadVehicleFile(vehicleFile);
+    const bool fuelFromCar = carFuel != nullptr;
+    if (fuelFromCar) {
+        identity.fuel = *carFuel;
     }
     if (make && *make) {
         identity.carMake = identity.huMake = make;
@@ -398,14 +358,21 @@ std::vector<uint8_t> buildCarServiceDiscovery(const uint8_t* base, size_t baseLe
     printf("[SDR] ServiceDiscovery identity: %s %s %s, %s-hand drive (BT channel: none)\n", identity.carMake.c_str(),
            identity.carModel.c_str(), identity.carYear.c_str(),
            identity.driverPosition == DriverPosition::kRight ? "right" : "left");
-    declareFuel(sdr, identity.fuel);
+    declareFuel(sdr, identity.fuel, fuelFromCar);
     tuneMainDisplay(sdr, display);
     declareTouchscreen(sdr, display);
-    removeMediaChannel(sdr);
-    if (g_trim) {
-        g_trim(sdr);
+    if (audioOverAa) {
+        // The line that says where the media goes, as removeMediaChannel prints it for Bluetooth.
+        printf("[SDR] kept channel %u (media over Android Auto)\n", channel::kMediaAudio);
+    } else {
+        removeMediaChannel(sdr);
     }
-    retypeGuidanceSink(sdr);
+    if (g_trim) {
+        g_trim(sdr, carSensors);
+    }
+    if (!audioOverAa) {
+        retypeGuidanceSink(sdr);
+    }
     return sdr;
 }
 

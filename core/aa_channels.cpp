@@ -71,6 +71,12 @@ bool AASession::dispatch(uint8_t channel, const Message& message) {
             break;
         case Route::kAudioStop:
             printf("[AASession] >>> Received AV STOP_INDICATION on Channel %u.\n", channel);
+            if (channel == channel::kMediaAudio) {
+                flushPlayedAcks();  // what the phone sent is acked: nothing comes until the stream starts again
+            }
+            if (audioOverAa_ && audio_.fn) {
+                audio_.fn(channel, AudioEvent::kStop, 0, nullptr, 0, audio_.user);
+            }
             break;
         case Route::kInputBinding:
             onInputBinding(channel);
@@ -188,12 +194,17 @@ bool AASession::onTlsHandshake(const Message& message) {
     return true;
 }
 
-// The description of this car: Google's Desktop Head Unit template, adapted by core/sdr_builder.cpp.
+// The description of this car: Google's Desktop Head Unit template, adapted by core/sdr_builder.cpp. Whether the car
+// takes the phone's sound is asked here, once: the phone keeps what it is told for the whole session. So is the fuel
+// the car says it runs on.
 void AASession::onDiscovery() {
     printf("[AASession] >>> Received ServiceDiscoveryRequest from phone! Sending ServiceDiscoveryResponse...\n");
+    audioOverAa_ = audioPath_ && audioPath_(audio_.user);
+    FuelType carFuel = FuelType::kUnleaded;
+    const bool fuelKnown = carFuel_.fn && carFuel_.fn(&carFuel, carFuel_.user);
     const Message response = message::discoveryResponse(
-        buildCarServiceDiscovery(kDhuSdpProtobuf, kDhuSdpProtobufLen, vehicleFile_, softwareVersion_, display_,
-                                 carMake_, codedSide_, codedModel_));
+        buildCarServiceDiscovery(kDhuSdpProtobuf, kDhuSdpProtobufLen, softwareVersion_, display_, carMake_, codedSide_,
+                                 codedModel_, audioOverAa_, fuelKnown ? &carFuel : nullptr, inbox_.carSensorsGiven()));
     if (sendSealed(channel::kControl, response)) {
         printf("[AASession] >>> Sent ServiceDiscoveryResponse (%u bytes)\n", static_cast<unsigned>(response.size()));
     }
@@ -209,13 +220,24 @@ void AASession::onAudioFocus(const Message& message) {
     sendSealed(channel::kControl, message::audioFocusResponse(granted));
 }
 
-// Maps asks when guidance starts and ends; without an answer it never gets it. Always granted: this head unit runs no
-// guidance of its own.
+// Maps asks when guidance starts and ends; without an answer it never gets it. Granted PROJECTED, whatever it asks:
+// this head unit runs no guidance of its own. NATIVE only while the car's own navigation guides (postCarGuidance): one
+// guidance at a time, as iDrive keeps it with CarPlay; unless the car stops its guidance for the phone's, which the
+// phone's PROJECTED starts (setCarGuidanceStop).
 void AASession::onNavigationFocus(const Message& message) {
     const uint32_t asked = bodyField(message, 1);
-    const bool sent = sendSealed(channel::kControl, message::navigationFocusResponse());
-    printf("[AASession] >>> NavigationFocusRequest (type=%d) -> NavigationFocusResponse(PROJECTED) %s\n",
-           signedOrMinusOne(asked), sent ? "sent" : "SEND FAILED");
+    if (asked == focus::kNavigationProjected || asked == focus::kNavigationNative) {
+        onPhoneGuidance(asked == focus::kNavigationProjected);
+    }
+    const bool carGuides = inbox_.carGuides();
+    const bool projected = !carGuides || carYields_;
+    const bool sent = sendNavigationFocus(projected);
+    printf("[AASession] >>> NavigationFocusRequest (type=%d) -> NavigationFocusResponse(%s) %s\n",
+           signedOrMinusOne(asked),
+           !carGuides  ? "PROJECTED"
+           : projected ? "PROJECTED, the car's navigation stops guiding for the phone's"
+                       : "NATIVE, the car's navigation guides",
+           sent ? "sent" : "SEND FAILED");
 }
 
 // The phone ends the session: answered, then the session ends here. Left unanswered while waiting for the phone to
@@ -255,6 +277,9 @@ void AASession::onSensorStart(uint8_t channel, const Message& message) {
         inbox_.startLocation(periodMs == kNoField ? sensor::kDefaultPeriodMs : periodMs);
         printf("[AASession] location: the phone subscribed to the car's position\n");
     }
+    if (inbox_.startCarSensor(type)) {
+        printf("[AASession] %s: the phone subscribed to the car's reading\n", carSensorName(type));
+    }
     if (type != kNoField) {
         sendSensorEvent(type);
     }
@@ -264,16 +289,19 @@ void AASession::onSensorStart(uint8_t channel, const Message& message) {
 
 // Only the main display gets the focus: focusing every display of the template makes the phone encode several
 // H.264 streams, and only channel 6 is shown.
+// The music acked as the car plays it gets the wider window that goes with it (PlayedAcks::kWindow).
 void AASession::onSetup(uint8_t channel) {
     printf("[AASession] >>> AV SETUP_REQUEST on Channel %u: SETUP_RESPONSE%s\n", channel,
            channel == channel::kVideo ? " and VIDEO_FOCUS" : "");
-    if (sendSealed(channel, message::setupResponse())) {
-        printf("[AASession] >>> Sent AV SETUP_RESPONSE on Channel %u (max_unacked=%u)!\n", channel, kMaxUnacked);
+    const uint32_t window =
+        channel == channel::kMediaAudio && audioOverAa_ && audioTaken_ ? PlayedAcks::kWindow : kMaxUnacked;
+    if (sendSealed(channel, message::setupResponse(window))) {
+        printf("[AASession] >>> Sent AV SETUP_RESPONSE on Channel %u (max_unacked=%u)!\n", channel, window);
     }
     if (channel == channel::kVideo) {
         sendVideoFocus(true, false);
         videoReady_ = true;
-        keyframe_.videoStarted(locationClockMs());
+        keyframe_.videoStarted(nowMs());
         const FocusRequest deferred = inbox_.takeFocus();
         if (deferred != kFocusNone && (deferred == kFocusProjected) != projected_) {
             sendCarFocus(deferred);
@@ -285,26 +313,48 @@ void AASession::onSetup(uint8_t channel) {
 // stream stopped and started again (guidance, Assistant) gets a new one, and acks with 0 then fill the phone's window
 // of unacked messages: the stream stalls.
 void AASession::onStart(uint8_t channel, const Message& message) {
+    if (channel == channel::kMediaAudio) {
+        flushPlayedAcks();  // with the session id of the stream they came on
+    }
     const uint32_t session = bodyField(message, 1);
     if (session != kNoField) {
         mediaSessions_[channel] = session;
     }
     printf("[AASession] >>> AV START_INDICATION on Channel %u (session %u)\n", channel,
            session == kNoField ? 0u : session);
+    if (audioOverAa_ && audio_.fn && channel::isAudioSink(channel)) {
+        const uint32_t config = bodyField(message, 2);  // the index of the configuration the phone took
+        audio_.fn(channel, AudioEvent::kStart, config == kNoField ? 0 : config, nullptr, 0, audio_.user);
+    }
 }
 
 // Media of any channel: counted, video handed to the callbacks, everything acked. The phone counts each media message
 // it sends against its window of kMaxUnacked until acked, whether the head unit could use it or not: video cut too
-// short to hold a picture is acked too, or it would hold a slot of that window for the rest of the session.
+// short to hold a picture is acked too, or it would hold a slot of that window for the rest of the session. The music
+// played by the car (sound through Android Auto, with its output's counts) is acked as the car plays it instead
+// (PlayedAcks, sendPlayedAcks); the prompts as they come, as their route may keep them waiting a few seconds.
 void AASession::onMedia(uint8_t channel, uint16_t id, const Message& message) {
+    bool acked = true;  // as it comes
     ++mediaMessages_;
     if (mediaMessages_ % kMediaLogEvery == 1) {
         printf("[AASession] >>> Streaming Media Frame %u on Channel %u (%u bytes)\n", mediaMessages_, channel,
                static_cast<unsigned>(message.size()));
     }
     if (channel::isAudioSink(channel) && id == msg::kMediaData) {
-        // Sound plays over the car's Bluetooth: phone audio is only counted (8-byte timestamp, then s16le PCM).
+        // 8-byte timestamp, then s16le PCM: counted, and played by the car when this session's discovery declared the
+        // sinks (sound through Android Auto); otherwise sound plays over the car's Bluetooth and it is only counted.
         if (message.size() > kTimestampedHeader) {
+            if (audioOverAa_ && audio_.fn) {
+                audio_.fn(channel, AudioEvent::kData, 0, &message[kTimestampedHeader],
+                          message.size() - kTimestampedHeader, audio_.user);
+                uint32_t given = 0, taken = 0, perSecond = 0;
+                if (channel == channel::kMediaAudio && audioTaken_ &&
+                    audioTaken_(channel, &given, &taken, &perSecond, audio_.user)) {
+                    playedAcks_.add(given, static_cast<uint32_t>(nowMs()));
+                    sendPlayedAcks();  // within the lead already: acked at once
+                    acked = false;
+                }
+            }
             uint32_t& count = audioMessages_[channel == channel::kMediaAudio ? 1 : 0];
             ++count;
             if (count <= kAudioLoggedFirst || count % kAudioLogEvery == 0) {
@@ -336,7 +386,9 @@ void AASession::onMedia(uint8_t channel, uint16_t id, const Message& message) {
             g_trail.stage = kTrailHandler;
         }
     }
-    sendSealed(channel, message::mediaAck(mediaSessions_[channel]));
+    if (acked) {
+        sendSealed(channel, message::mediaAck(mediaSessions_[channel]));
+    }
 }
 
 // A message the phone sent on one of its streams, but lost on the way (a fragment that did not decrypt, a reassembly
@@ -399,21 +451,54 @@ void AASession::onMicrophoneOpen(uint8_t channel, const Message& message) {
 
 // ---- status channels ----------------------------------------------------------------------------------------------
 
-// Guidance state, next turn, distance...: nothing is answered, all goes to the callback (the cluster arrows).
+// Guidance state, next turn, distance...: nothing is answered, all goes to the callback (the cluster arrows). The
+// guidance state also starts or ends the phone's guidance: a start that stops the car's own gives a phone told NATIVE
+// its focus back, unrequested.
 void AASession::onNavigationStatus(uint16_t id, const Message& message) {
+    const uint32_t state = id == msg::kGuidanceState ? bodyField(message, 1) : kNoField;
     if ((navigationLogged_++ % kNavigationLogEvery) == 0 || id == msg::kGuidanceState) {
         printf("[AASession] nav status ch10: msg 0x%04X (%u bytes)%s\n", id, static_cast<unsigned>(message.size()),
                id != msg::kGuidanceState    ? ""
-               : bodyField(message, 1) == 1 ? " guidance ACTIVE"
+               : state == guidance::kActive ? " guidance ACTIVE"
                                             : " guidance inactive");
+    }
+    if ((state == guidance::kActive || state == guidance::kInactive) && onPhoneGuidance(state == guidance::kActive) &&
+        navigationFocus_ == focus::kNavigationNative) {
+        const bool sent = sendNavigationFocus(true);
+        printf("[AASession] the phone guides, the car's navigation stops guiding for it: navigation focus %s\n",
+               sent ? "PROJECTED, told to the phone unrequested" : "PROJECTED, SEND FAILED");
     }
     if (navigation_.fn) {
         navigation_.fn(id, bodyOf(message), bodySize(message), navigation_.user);
     }
 }
 
-// Playback state every second, track metadata and album art: only changes of state are logged.
+// Playback state every second, track metadata and album art: only changes of state are logged. The track details go
+// to their callback when they change (from none at the start of each session); their text is never logged.
 void AASession::onPlaybackStatus(uint16_t id, const Message& message) {
+    if (id == msg::kPlaybackMetadata) {
+        MediaMetadata m;
+        if (!decodeMediaMetadata(bodyOf(message), bodySize(message), m)) {
+            if (!metadataRefused_) {
+                metadataRefused_ = true;
+                printf("[AASession] media status ch12: track details (msg 0x8003, %u bytes) not read\n",
+                       static_cast<unsigned>(bodySize(message)));
+            }
+            return;
+        }
+        if (!metadataRead_) {
+            metadataRead_ = true;
+            printf("[AASession] media status ch12: track details (msg 0x8003) read\n");
+        }
+        if (m == metadata_) {
+            return;
+        }
+        metadata_ = m;
+        if (metadataCb_.fn) {
+            metadataCb_.fn(m, metadataCb_.user);
+        }
+        return;
+    }
     if (id != msg::kPlaybackState) {
         return;
     }

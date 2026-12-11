@@ -16,7 +16,7 @@
 CXX       = arm-linux-gnueabihf-g++
 SYSROOT  ?= /sysroot
 ARCH      = -march=armv7-a -mfpu=neon -mfloat-abi=hard
-CXXFLAGS ?= -std=gnu++0x -O2 -Wall -Wextra -fstack-protector $(ARCH)
+CXXFLAGS ?= -std=gnu++0x -O2 -Wall -Wextra -fstack-protector $(ARCH) $(ARM_EXTRA_CXXFLAGS)
 CPPFLAGS += -D_FORTIFY_SOURCE=2 -Iplatform -Icore -Icore/include
 HDR_ROOT ?= /opt/hdr-armhf/usr
 CPPFLAGS += -I$(HDR_ROOT)/include -I$(HDR_ROOT)/include/arm-linux-gnueabihf
@@ -36,7 +36,7 @@ CORE_OBJ = $(CORE_SRC:.cpp=.o)
 # The cluster guidance (platform/kombi_*), in the service and in its tests.
 KOMBI_SRC = platform/kombi_phone.cpp platform/kombi_display.cpp platform/kombi_someip.cpp platform/kombi_graph.cpp \
             platform/kombi_client.cpp platform/kombi_guide.cpp platform/kombi_nav.cpp platform/kombi_most.cpp \
-            platform/kombi_most_layout.cpp
+            platform/kombi_most_layout.cpp platform/kombi_offer.cpp
 KOMBI_OBJ = $(KOMBI_SRC:.cpp=.o)
 # Android Auto over a USB cable: the kernel's usbfs, the accessory switch, the bridge to the session, the loop.
 USB_SRC = platform/usb_devfs.cpp platform/usb_accessory.cpp platform/usb_bridge.cpp platform/usb_loop.cpp
@@ -44,9 +44,9 @@ USB_OBJ = $(USB_SRC:.cpp=.o)
 DAEMON_SRC = platform/alps_spp.cpp platform/alps_spp_codec.cpp platform/evo_ap.cpp \
              platform/evo_ap_config.cpp platform/evo_spp_snapshot.cpp platform/evo_touch.cpp platform/evo_knob.cpp \
              platform/vmost_client.cpp platform/evo_control.cpp platform/evo_sdr_sensors.cpp platform/evo_mic.cpp \
-             $(KOMBI_SRC) platform/evo_bmw_guidance.cpp platform/evo_pill.cpp \
-             platform/peek_timing.cpp platform/wireless_loop.cpp platform/service_app.cpp platform/main.cpp \
-             platform/wifi_link.cpp $(USB_SRC)
+             platform/car_audio.cpp platform/carplay_source.cpp platform/evo_audio_out.cpp \
+             $(KOMBI_SRC) platform/evo_bmw_guidance.cpp platform/evo_pill.cpp platform/peek_timing.cpp platform/wireless_loop.cpp platform/service_app.cpp \
+             platform/main.cpp platform/wifi_link.cpp platform/car_vehicle.cpp $(USB_SRC)
 DAEMON_OBJ = $(CORE_OBJ) $(DAEMON_SRC:.cpp=.o)
 SUPERVISOR_OBJ = tools/aa_supervisor.o platform/evo_spp_snapshot.o platform/alps_spp.o platform/alps_spp_codec.o \
             platform/evo_ilm.o platform/evo_process.o platform/evo_ap.o platform/evo_ap_config.o platform/evo_wlan.o \
@@ -57,18 +57,20 @@ CAPTURE_OBJ = tools/evo_capture.o
 ARM_OBJ = $(sort $(DAEMON_OBJ) $(PLATFORM_OBJ) $(SUPERVISOR_OBJ) $(CHECK_OBJ) $(CAPTURE_OBJ))
 # The service's modules tests/test_wireless_lifecycle.cpp links around its fake Alps link and handshake.
 LIFECYCLE_OBJ = $(PLATFORM_OBJ) platform/evo_touch.o platform/evo_knob.o platform/vmost_client.o platform/evo_control.o \
-                platform/evo_mic.o platform/evo_pill.o $(KOMBI_OBJ) platform/evo_bmw_guidance.o platform/peek_timing.o \
-                platform/wifi_link.o $(USB_OBJ)
+                platform/evo_mic.o platform/car_audio.o platform/carplay_source.o \
+                platform/evo_audio_out.o platform/evo_pill.o $(KOMBI_OBJ) platform/evo_bmw_guidance.o platform/peek_timing.o \
+                platform/wifi_link.o platform/car_vehicle.o $(USB_OBJ)
 
 VIDEO_LIBS = -l:libxsvideo.so.4 -l:libdrm_omap.so.1 -l:libdrm.so.2 -lpthread -lrt
 
-.PHONY: all daemon hmiapp dev-tools check style clean verify_core verify_binary verify_wireless verify_repo \
+.PHONY: all daemon hmiapp dev-tools check style clean verify_core verify_binary verify_wireless verify_repo package-local \
         test-host-sanitizers test-unit-sanitizers test-frame-host test-session-host test-kombi-core-host \
         test-host test-parsers test-spp-host test-kombi-host test-gps-host test-capture-host test-touch-live \
         tests/evo-check-host test-arm-all test-pb-arm-build test-sdr-arm-build test-kombi-arm-build \
         test-session-silence-arm-build test-presentation-arm-build test-wireless-lifecycle-arm-build \
         test-gps-arm-build test-supervisor-arm-build test-hmiapp-arm-build test-spawn-arm-build test-lm-cli-arm-build \
-        test-phone-arm-build test-usb-host test-usb-arm-build test-wifi-arm-build test-update-arm-build
+        test-phone-arm-build test-usb-host test-usb-arm-build test-wifi-arm-build test-update-arm-build \
+        test-audio-arm-build test-vehicle-arm-build
 all: daemon aa-supervisor hmiapp
 
 %.o: %.cpp
@@ -90,7 +92,8 @@ aa-supervisor: $(SUPERVISOR_OBJ)
 # iDrive PluginApp (installed in /opt/hmi/data/ro/Plugins/EntryAad, loaded by HmiMain3D at boot). Its objects are
 # position independent and hidden: HmiMain3D only looks up pluginAppInfo, the one symbol the library exports.
 HMI_SRC = hmiapp/entry_aa_app.cpp hmiapp/bmw_framework.cpp hmiapp/app_log.cpp hmiapp/app_guards.cpp \
-          hmiapp/service_link.cpp hmiapp/car_signals.cpp hmiapp/hold_machine.cpp hmiapp/idrive_coding.cpp
+          hmiapp/service_link.cpp hmiapp/car_signals.cpp hmiapp/hold_machine.cpp hmiapp/idrive_coding.cpp \
+          hmiapp/idrive_touch.cpp
 HMI_OBJ = $(HMI_SRC:.cpp=.o)
 HMI_LIBDIRS = -L$(SYSROOT)/opt/hmi/lib -Wl,-rpath-link,$(SYSROOT)/opt/hmi/lib
 hmiapp: hmiapp/libEntryAad.so
@@ -99,6 +102,17 @@ $(HMI_OBJ): hmiapp/%.o: hmiapp/%.cpp
 hmiapp/libEntryAad.so: $(HMI_OBJ)
 	$(CXX) $(CXXFLAGS) -fPIC -shared -Wl,-soname,libEntryAad.so $^ -o $@ \
 	    $(HARDEN_LDFLAGS) $(LDSHLIB) $(HMI_LIBDIRS) -l:libAppFramework.A.so -l:libCoreFramework.A.so -lpthread -lrt -ldl
+
+# SDK-only strict link: the HMI supplies clock_gettime through librt, so resolve it for this throwaway link.
+.PHONY: sdk-link-check
+sdk-link-check: hmiapp/libEntryAad.so
+	$(CXX) $(CXXFLAGS) -fPIC -shared -Wl,-z,defs $(HMI_OBJ) -o hmiapp/sdk-link-check.so \
+	    $(LDSHLIB) $(HMI_LIBDIRS) -l:libAppFramework.A.so -l:libCoreFramework.A.so -lpthread -ldl -lrt
+	arm-linux-gnueabihf-readelf --dyn-syms -W hmiapp/libEntryAad.so | \
+	    awk '$$7 == "UND" && $$5 == "GLOBAL" { sub(/@.*/, "", $$8); print $$8 }' | sort > hmiapp/sdk-imports.txt
+	arm-linux-gnueabihf-readelf --dyn-syms -W hmiapp/sdk-link-check.so | \
+	    awk '$$7 == "UND" && $$5 == "GLOBAL" { sub(/@.*/, "", $$8); print $$8 }' | sort > hmiapp/sdk-checked-imports.txt
+	diff -u hmiapp/sdk-imports.txt hmiapp/sdk-checked-imports.txt
 
 # Read-only diagnostics, run by hand on the car; neither is part of a release.
 dev-tools: evo-check evo-capture
@@ -118,6 +132,12 @@ verify_binary:
 verify_wireless:
 	python3 tools/verify_wireless.py
 
+ARM_JOBS ?= 4
+package-local:
+	bash toolchain/tc.sh make -j$(ARM_JOBS) all
+	$(MAKE) verify_binary verify_wireless
+	python3 tools/package_release.py --unsigned
+
 # Style tools: on the PATH, or in STYLE_TOOLS (a folder holding clang-format and ruff, e.g. a virtual environment's bin).
 STYLE_TOOLS ?=
 RUFF ?= $(if $(STYLE_TOOLS),$(STYLE_TOOLS)/ruff,ruff)
@@ -127,6 +147,7 @@ style:
 	$(RUFF) check .
 	$(SHELLCHECK) -s sh -S style .githooks/pre-push
 	$(SHELLCHECK) -S style toolchain/tc.sh
+	$(SHELLCHECK) -s sh -S style toolchain/make-sdk-stubs.sh
 check: style verify_core verify_repo test-host
 
 # ---- tests on the PC ------------------------------------------------------------------------------------------------
@@ -163,6 +184,11 @@ test-host: test-parsers test-spp-host test-kombi-host test-gps-host test-capture
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_evo_input.cpp platform/evo_touch.cpp platform/evo_knob.cpp platform/vmost_client.cpp \
 	    -ldl -o tests/test-evo-input
 	./tests/test-evo-input $(CURDIR)/tests/fake-vmostclient.so
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_car_vehicle.cpp platform/car_vehicle.cpp platform/vmost_client.cpp -ldl \
+	    -o tests/test-car-vehicle
+	./tests/test-car-vehicle
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_car_sensors.cpp core/car_inbox.cpp -o tests/test-car-sensors
+	./tests/test-car-sensors
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_evo_control.cpp platform/evo_control.cpp -o tests/test-evo-control
 	./tests/test-evo-control
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_peek_timing.cpp platform/peek_timing.cpp -o tests/test-peek-timing
@@ -184,6 +210,18 @@ test-host: test-parsers test-spp-host test-kombi-host test-gps-host test-capture
 	    -o tests/fake-libasound.so
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_evo_mic.cpp platform/evo_mic.cpp -ldl -o tests/test-evo-mic
 	./tests/test-evo-mic $(CURDIR)/tests/fake-libasound.so
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_carplay_source.cpp platform/carplay_source.cpp platform/vmost_client.cpp -ldl \
+	    -o tests/test-carplay-source
+	./tests/test-carplay-source
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_media_metadata.cpp -o tests/test-media-metadata
+	./tests/test-media-metadata
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_audio_routes.cpp -o tests/test-audio-routes
+	./tests/test-audio-routes
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_car_audio.cpp platform/car_audio.cpp platform/evo_audio_out.cpp -ldl \
+	    -o tests/test-car-audio
+	./tests/test-car-audio $(CURDIR)/tests/fake-libasound.so
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_rate_converter.cpp -o tests/test-rate-converter
+	./tests/test-rate-converter
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_spawn_attr.cpp -o tests/test-spawn-attr
 	./tests/test-spawn-attr
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_popup_peek.cpp -o tests/test-popup-peek
@@ -192,8 +230,14 @@ test-host: test-parsers test-spp-host test-kombi-host test-gps-host test-capture
 	./tests/test-hold-machine
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_child_reaper.cpp -o tests/test-child-reaper
 	./tests/test-child-reaper
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_idrive_touch.cpp hmiapp/idrive_touch.cpp -o tests/test-idrive-touch
+	./tests/test-idrive-touch
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_vtable_check.cpp -o tests/test-vtable-check
 	./tests/test-vtable-check
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_skip_hook.cpp -o tests/test-skip-hook
+	./tests/test-skip-hook
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_voice_key.cpp -o tests/test-voice-key
+	./tests/test-voice-key
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_posted_task.cpp -o tests/test-posted-task
 	./tests/test-posted-task
 	python3 tests/test_idrive_lookups.py
@@ -214,6 +258,7 @@ test-host: test-parsers test-spp-host test-kombi-host test-gps-host test-capture
 	./tests/test-update-package
 	python3 tests/test_update_release.py tests/test-update-package
 	python3 tests/test_docs.py
+	python3 tests/test_rhmi_ids.py
 	$(HOST_CXX) $(HOST_FLAGS) $(HOST_SSL_FLAGS) tests/test_update_install.cpp $(UPDATE_SRC) -lcrypto \
 	    -o tests/test-update-install
 	./tests/test-update-install
@@ -258,6 +303,11 @@ test-unit-sanitizers:
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_evo_input.cpp platform/evo_touch.cpp platform/evo_knob.cpp \
 	    platform/vmost_client.cpp -ldl -o tests/test-evo-input
 	./tests/test-evo-input $(CURDIR)/tests/fake-vmostclient.so
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_car_vehicle.cpp platform/car_vehicle.cpp platform/vmost_client.cpp -ldl \
+	    -o tests/test-car-vehicle
+	./tests/test-car-vehicle
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_car_sensors.cpp core/car_inbox.cpp -o tests/test-car-sensors
+	./tests/test-car-sensors
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_evo_control.cpp platform/evo_control.cpp -o tests/test-evo-control
 	./tests/test-evo-control
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_peek_timing.cpp platform/peek_timing.cpp -o tests/test-peek-timing
@@ -266,6 +316,8 @@ test-unit-sanitizers:
 	./tests/test-volume-state
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_volume_pill.cpp -o tests/test-volume-pill
 	./tests/test-volume-pill
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_audio_routes.cpp -o tests/test-audio-routes
+	./tests/test-audio-routes
 	$(HOST_CXX) $(HOST_FLAGS) -Icore/include tests/test_sdr_g20.cpp core/sdr_builder.cpp platform/evo_sdr_sensors.cpp \
 	    -o tests/test-sdr-g20
 	./tests/test-sdr-g20
@@ -280,8 +332,14 @@ test-unit-sanitizers:
 	./tests/test-hold-machine
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_child_reaper.cpp -o tests/test-child-reaper
 	./tests/test-child-reaper
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_idrive_touch.cpp hmiapp/idrive_touch.cpp -o tests/test-idrive-touch
+	./tests/test-idrive-touch
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_vtable_check.cpp -o tests/test-vtable-check
 	./tests/test-vtable-check
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_skip_hook.cpp -o tests/test-skip-hook
+	./tests/test-skip-hook
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_voice_key.cpp -o tests/test-voice-key
+	./tests/test-voice-key
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_pending_restart.cpp -o tests/test-pending-restart
 	./tests/test-pending-restart
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_guard_file.cpp -o tests/test-guard-file
@@ -329,10 +387,25 @@ test-unit-sanitizers:
 test-frame-host:
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_aa_frame.cpp core/aa_frame.cpp -o tests/test-aa-frame
 	./tests/test-aa-frame
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_played_acks.cpp -o tests/test-played-acks
+	./tests/test-played-acks
 
 test-session-host:
+ifneq ($(strip $(HOST_CACHE)),)
+	@set -eu; \
+	    objects=$$(mktemp -d); \
+	    trap 'rm -f -- "$$objects"/*.o; rmdir -- "$$objects"' EXIT; \
+	    set --; \
+	    for source in tests/test_session_phone.cpp $(SESSION_SRC); do \
+	        object="$$objects/$$#.o"; \
+	        $(HOST_CACHE) $(HOST_CXX) $(HOST_FLAGS) $(HOST_SSL_FLAGS) -Icore/include -c "$$source" -o "$$object"; \
+	        set -- "$$@" "$$object"; \
+	    done; \
+	    $(HOST_CXX) $(HOST_FLAGS) "$$@" -lssl -lcrypto -o tests/test-session-phone
+else
 	$(HOST_CXX) $(HOST_FLAGS) $(HOST_SSL_FLAGS) -Icore/include tests/test_session_phone.cpp $(SESSION_SRC) -lssl -lcrypto \
 	    -o tests/test-session-phone
+endif
 	./tests/test-session-phone tests/fixtures/session_phone.golden
 
 test-parsers:
@@ -371,6 +444,8 @@ test-kombi-core-host:
 	./tests/test-kombi-golden
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_kombi_most.cpp $(KOMBI_SRC) -o tests/test-kombi-most
 	./tests/test-kombi-most
+	$(HOST_CXX) $(HOST_FLAGS) tests/test_kombi_offer.cpp $(KOMBI_SRC) -o tests/test-kombi-offer
+	./tests/test-kombi-offer
 
 test-kombi-host: test-kombi-core-host
 	$(HOST_CXX) $(HOST_FLAGS) tests/test_bmw_guidance.cpp platform/evo_bmw_guidance.cpp $(HOST_DBUS) -o tests/test-bmw-guidance
@@ -405,7 +480,7 @@ test-touch-live:
 test-arm-all: dev-tools test-pb-arm-build test-sdr-arm-build test-kombi-arm-build test-session-silence-arm-build test-media-arm-build \
               test-presentation-arm-build test-wireless-lifecycle-arm-build test-gps-arm-build test-supervisor-arm-build \
               test-hmiapp-arm-build test-spawn-arm-build test-lm-cli-arm-build test-phone-arm-build \
-              test-usb-arm-build test-wifi-arm-build test-update-arm-build
+              test-usb-arm-build test-wifi-arm-build test-update-arm-build test-audio-arm-build test-vehicle-arm-build
 
 # The stand-in vMOST library (tests/fake_vmostclient.c) for the ARM tests that load it: input and evo-reboot.
 tests/fake-vmostclient-arm.so: tests/fake_vmostclient.c
@@ -421,6 +496,19 @@ test-update-arm-build: tests/fake-vmostclient-arm.so
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) tests/test_evo_reboot.cpp platform/evo_reboot.cpp platform/vmost_client.cpp \
 	    -o tests/test-evo-reboot-arm $(LDSHLIB) -ldl -lrt
 
+# Sound through Android Auto: the car's routes, and the outputs on a stand-in libasound (tests/fake_libasound.c).
+tests/fake-libasound-arm.so: tests/fake_libasound.c
+	arm-linux-gnueabihf-gcc $(ARCH) -std=c99 -Wall -Wextra -Werror -shared -fPIC -Wl,-soname,libasound.so.2 $< -o $@
+test-audio-arm-build: tests/fake-libasound-arm.so
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) tests/test_audio_routes.cpp -o tests/test-audio-routes-arm $(LDSHLIB)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) tests/test_played_acks.cpp -o tests/test-played-acks-arm $(LDSHLIB)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) tests/test_rate_converter.cpp -o tests/test-rate-converter-arm $(LDSHLIB)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) tests/test_car_audio.cpp platform/car_audio.cpp platform/evo_audio_out.cpp \
+	    -o tests/test-car-audio-arm $(LDSHLIB) -lpthread -ldl -lrt
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) tests/test_carplay_source.cpp platform/carplay_source.cpp platform/vmost_client.cpp \
+	    -o tests/test-carplay-source-arm $(LDSHLIB) -lpthread -ldl -lrt
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) tests/test_media_metadata.cpp -o tests/test-media-metadata-arm $(LDSHLIB)
+
 test-pb-arm-build:
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) tests/test_pb.cpp -o tests/test-pb-arm $(LDSHLIB) -lrt
 
@@ -430,6 +518,8 @@ test-spawn-arm-build:
 test-hmiapp-arm-build: hmiapp/libEntryAad.so
 	$(CXX) $(CXXFLAGS) tests/test_hmiapp_load.cpp -o tests/test-hmiapp-load-arm $(LDSHLIB) $(HMI_LIBDIRS) -ldl
 	$(CXX) $(CXXFLAGS) tests/test_hold_machine.cpp hmiapp/hold_machine.cpp -o tests/test-hold-machine-arm $(LDSHLIB)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) tests/test_skip_hook.cpp -o tests/test-skip-hook-arm $(LDSHLIB) -lpthread
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) tests/test_voice_key.cpp -o tests/test-voice-key-arm $(LDSHLIB) -lpthread
 
 # LD_PRELOAD stub for the car's own LayerManagerControl (tests/test_real_lm_cli.py).
 test-lm-cli-arm-build:
@@ -437,6 +527,14 @@ test-lm-cli-arm-build:
 
 test-gps-arm-build:
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) tests/test_evo_gps.cpp -o tests/test-evo-gps-arm $(LDSHLIB) -lrt
+
+# What the car says of itself (Vehicle 0x05.00, Climate 0x71.00, the cluster 0xE0.00) read on a fake vMOST connection,
+# and its readings for the phone's sensors (core/car_sensors.hpp).
+test-vehicle-arm-build:
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) tests/test_car_vehicle.cpp platform/car_vehicle.cpp platform/vmost_client.cpp \
+	    -o tests/test-car-vehicle-arm $(LDSHLIB) -lpthread -ldl -lrt
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) tests/test_car_sensors.cpp core/car_inbox.cpp -o tests/test-car-sensors-arm \
+	    $(LDSHLIB) -lpthread -lrt
 
 test-supervisor-arm-build:
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) tests/test_spp_snapshot.cpp platform/evo_spp_snapshot.cpp -o tests/test-spp-snapshot-arm $(LDSHLIB)
@@ -467,6 +565,7 @@ test-kombi-arm-build: $(KOMBI_OBJ) core/tcp_server.o core/car_inbox.o
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) tests/test_kombi_nav.cpp $(KOMBI_OBJ) -o tests/test-kombi-nav-arm $(LDSHLIB) -lpthread -lrt
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) tests/test_kombi_golden.cpp $(KOMBI_OBJ) -o tests/test-kombi-golden-arm $(LDSHLIB) -lpthread -lrt
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) tests/test_kombi_most.cpp $(KOMBI_OBJ) -o tests/test-kombi-most-arm $(LDSHLIB) -lpthread -lrt
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) tests/test_kombi_offer.cpp $(KOMBI_OBJ) -o tests/test-kombi-offer-arm $(LDSHLIB) -lpthread -lrt
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) tests/test_no_inherit.cpp core/tcp_server.o core/car_inbox.o $(KOMBI_OBJ) \
 	    -o tests/test-no-inherit-arm $(LDSHLIB) -lpthread -lrt
 

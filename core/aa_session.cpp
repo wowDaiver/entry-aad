@@ -34,6 +34,11 @@ const uint64_t kPingEveryMs = 1000;
 // slow Wi-Fi. The head unit takes one connection at a time; a peer that keeps it busy with frames (an empty one resets
 // the silence above) without ever finishing TLS would keep the phone out for good.
 const uint64_t kTlsDeadlineMs = 10000;
+// The longest wait on the phone's socket before the clock is read again, when nothing wakes the session thread.
+const int kLookMs = 1000;
+// The same while some of the phone's music waits for its ack (PlayedAcks): the car takes it at its own pace, and the
+// phone sends the next message only once acked.
+const int kPlayedLookMs = 10;
 const unsigned kOwnPingsLogged = 5;  // then one in kOwnPingsLogEvery
 const unsigned kOwnPingsLogEvery = 300;
 const unsigned kFramesLoggedFirst = 40;  // per channel, then one frame in kFramesLoggedEvery
@@ -73,18 +78,25 @@ AASession::AASession()
     : socket_(-1),
       running_(false),
       thread_(0),
-      vehicleFile_(nullptr),
+      lookMs_(kLookMs),
       softwareVersion_(nullptr),
       carMake_(nullptr),
       codedSide_(DriverPosition::kLeft),
       codedModel_(nullptr),
+      audioPath_(nullptr),
+      audioTaken_(nullptr),
       longestSilenceMs_(0),
+      forcedAcks_(0),
       goodbye_(false),
       lastReceivedMs_(0),
       connectedMs_(0),
       givenUp_(false),
       videoReady_(false),
+      audioOverAa_(false),
       projected_(false),
+      navigationFocus_(0),
+      phoneGuides_(false),
+      carYields_(false),
       unreadableInARow_(0),
       sendBroken_(false),
       mediaMessages_(0),
@@ -135,6 +147,36 @@ void AASession::setNavStatusCallback(NavStatusCallback cb, void* user_data) {
     navigation_.user = user_data;
 }
 
+void AASession::setMediaMetadataCallback(MediaMetadataCallback cb, void* user_data) {
+    metadataCb_.fn = cb;
+    metadataCb_.user = user_data;
+}
+
+void AASession::setClock(MonotonicClock clock, void* user_data, int lookMs) {
+    clock_.fn = clock;
+    clock_.user = user_data;
+    lookMs_ = clock && lookMs > 0 ? lookMs : kLookMs;
+}
+
+uint64_t AASession::nowUs() const {
+    return clock_.fn ? clock_.fn(clock_.user) : monotonicUs();
+}
+
+uint64_t AASession::nowMs() const {
+    return clock_.fn ? clock_.fn(clock_.user) / 1000 : locationClockMs();
+}
+
+void AASession::setAudioPath(AudioPathQuery query, AudioCallback cb, void* user_data, AudioTakenQuery taken) {
+    audioPath_ = query;
+    audioTaken_ = taken;
+    audio_.fn = cb;
+    audio_.user = user_data;
+}
+
+void AASession::postAudioLoss() {
+    inbox_.postAudioLoss();
+}
+
 void AASession::postTouchEvent(const TouchEventOut& ev) {
     inbox_.postTouch(ev);
 }
@@ -159,8 +201,20 @@ void AASession::postNightMode(bool night) {
     inbox_.postNight(night);
 }
 
+void AASession::postCarGuidance(bool guiding) {
+    inbox_.postCarGuidance(guiding);
+}
+
+void AASession::postCarKeptGuidance() {
+    inbox_.postCarKeptGuidance();
+}
+
 void AASession::postCarLocation(const CarLocation& location) {
     inbox_.postLocation(location);
+}
+
+void AASession::postCarReadings(const CarReadings& readings) {
+    inbox_.postCarReadings(readings);
 }
 
 void AASession::postMicData(const uint8_t* pcm, size_t len) {
@@ -209,6 +263,8 @@ void AASession::closeSocket() {
 void AASession::resetCounters() {
     keysLogged_ = movesLogged_ = navigationLogged_ = pings_ = pingsAsked_ = pingAnswers_ = 0;
     playbackState_ = kNoField;
+    metadata_ = MediaMetadata();
+    metadataRead_ = metadataRefused_ = false;
     memset(framesSeen_, 0, sizeof(framesSeen_));
     plainAfterTls_ = refusedBeforeTls_ = plainKindCount_ = 0;
     plainKindsFull_ = false;
@@ -246,8 +302,13 @@ bool AASession::start(int client_fd) {
     tls_.reset();
     inbox_.reset();
     videoReady_ = false;
+    audioOverAa_ = false;
     projected_ = false;
+    navigationFocus_ = 0;
+    phoneGuides_ = false;
+    carYields_ = false;
     keyframe_.reset();
+    playedAcks_.reset();
     unreadableInARow_ = 0;
     sendBroken_ = false;
     microphoneChunks_ = 0;
@@ -262,6 +323,7 @@ bool AASession::start(int client_fd) {
     txRecords_.clear();
     txFrame_.clear();
     longestSilenceMs_.store(0);
+    forcedAcks_.store(0);
     goodbye_.store(false);  // after the ended callback of a session replaced above
     resetCounters();
     setRunning(true);
@@ -293,7 +355,7 @@ void* AASession::threadMain(void* self) {
 }
 
 void AASession::run() {
-    connectedMs_ = locationClockMs();
+    connectedMs_ = nowMs();
     printf("[AASession] Protocol thread active on fd %d.\n", socket_);
     printf("[AASession] Sending VersionRequest (v%u.%u)...\n", kVersionMajor, kVersionMinor);
     if (!sendPlain(channel::kControl, message::versionRequest())) {
@@ -333,7 +395,7 @@ void AASession::run() {
 }
 
 void AASession::finish() {
-    inbox_.stopLocation();
+    inbox_.stopSensors();
     // This thread alone closes the socket, whether the session ended by itself or stop() asked; the ended callback
     // runs only in the first case.
     const bool endedByItself = clearRunning();
@@ -347,14 +409,14 @@ void AASession::finish() {
 
 bool AASession::receiveExactly(uint8_t* to, size_t size) {
     size_t got = 0;
-    uint64_t lastDataMs = locationClockMs();
+    uint64_t lastDataMs = nowMs();
     uint64_t lastPingMs = 0;  // our last ping in this silence, 0: none yet
     unsigned unanswered = 0;  // our pings sent in this silence
     const int wakeFd = inbox_.wakeFd();
     // The car input and our pings are sent from this loop: a send that fails there ends it too.
     while (got < size && running() && !sendBroken_) {
         // Checked at every turn, data or not: bytes that trickle in keep the silence from ever counting.
-        if (!tls_.established() && locationClockMs() - connectedMs_ >= kTlsDeadlineMs) {
+        if (!tls_.established() && nowMs() - connectedMs_ >= kTlsDeadlineMs) {
             printf("[AASession] TLS still not established %u s after the connection: session ends.\n",
                    static_cast<unsigned>(kTlsDeadlineMs / 1000));
             return false;
@@ -366,6 +428,9 @@ bool AASession::receiveExactly(uint8_t* to, size_t size) {
             if (!running() || sendBroken_) {
                 return false;
             }
+        }
+        if (!sendPlayedAcks()) {
+            return false;
         }
         if (rxPos_ < rxEnd_) {
             const size_t avail = rxEnd_ - rxPos_;
@@ -390,7 +455,7 @@ bool AASession::receiveExactly(uint8_t* to, size_t size) {
             fds[1].revents = 0;
             nfds = 2;
         }
-        const int ready = poll(fds, nfds, 1000);
+        const int ready = poll(fds, nfds, playedAcks_.empty() || lookMs_ < kPlayedLookMs ? lookMs_ : kPlayedLookMs);
         if (ready < 0) {
             if (errno == EINTR) {
                 continue;
@@ -406,8 +471,8 @@ bool AASession::receiveExactly(uint8_t* to, size_t size) {
         }
         if (ready == 0 || !(fds[0].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
             // Silence is measured on the clock: car input wakes this loop far more often than once a second.
-            const uint64_t nowMs = locationClockMs();
-            const uint64_t silentMs = nowMs - lastDataMs;
+            const uint64_t now = nowMs();
+            const uint64_t silentMs = now - lastDataMs;
             if (silentMs >= kSilenceMs) {
                 printf(
                     "[AASession] No data from phone for %u s (%u pings of ours unanswered): treating session as "
@@ -415,8 +480,8 @@ bool AASession::receiveExactly(uint8_t* to, size_t size) {
                     static_cast<unsigned>(silentMs / 1000), unanswered);
                 return false;
             }
-            if (silentMs >= kPingAfterMs && (!lastPingMs || nowMs - lastPingMs >= kPingEveryMs) && askPhone(silentMs)) {
-                lastPingMs = nowMs;
+            if (silentMs >= kPingAfterMs && (!lastPingMs || now - lastPingMs >= kPingEveryMs) && askPhone(silentMs)) {
+                lastPingMs = now;
                 ++unanswered;
             }
             continue;
@@ -429,7 +494,7 @@ bool AASession::receiveExactly(uint8_t* to, size_t size) {
         if (n <= 0) {
             return false;
         }
-        lastDataMs = locationClockMs();
+        lastDataMs = nowMs();
         if (lastReceivedMs_ && lastDataMs - lastReceivedMs_ > longestSilenceMs_.load()) {
             longestSilenceMs_.store(static_cast<uint32_t>(lastDataMs - lastReceivedMs_));
         }
@@ -511,6 +576,33 @@ bool AASession::sendSealed(uint8_t channel, const Message& message, uint8_t flag
     return true;
 }
 
+// The phone's music acked as the car plays it (sound through Android Auto, core/played_acks.hpp): what came within the
+// lead of what the output took, and what waited a second. The acks carry the stream's session id, like those sent as
+// messages come.
+bool AASession::sendPlayedAcks() {
+    if (playedAcks_.empty()) {
+        return true;
+    }
+    uint32_t given = 0, taken = 0, perSecond = 0;
+    const bool counted = audioTaken_ && audioTaken_(channel::kMediaAudio, &given, &taken, &perSecond, audio_.user);
+    const unsigned forcedBefore = playedAcks_.forced();
+    unsigned due = counted ? playedAcks_.due(taken, PlayedAcks::leadBytes(perSecond), static_cast<uint32_t>(nowMs()))
+                           : playedAcks_.flush();
+    forcedAcks_ += playedAcks_.forced() - forcedBefore;
+    while (due-- > 0) {
+        if (!sendSealed(channel::kMediaAudio, message::mediaAck(mediaSessions_[channel::kMediaAudio]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void AASession::flushPlayedAcks() {
+    unsigned due = playedAcks_.flush();
+    while (due-- > 0 && sendSealed(channel::kMediaAudio, message::mediaAck(mediaSessions_[channel::kMediaAudio]))) {
+    }
+}
+
 // Encrypted, as the phone sends its own. False before the TLS handshake ended: nothing can be sealed yet, and the
 // phone is busy with it anyway. A ping that could not be sealed counts as asked: the silence limit decides. One that
 // could not be sent ends the session, as any failed send does.
@@ -518,7 +610,7 @@ bool AASession::askPhone(uint64_t silentMs) {
     if (!tls_.established()) {
         return false;
     }
-    const bool sent = sendSealed(channel::kControl, message::pingRequest(monotonicUs()));
+    const bool sent = sendSealed(channel::kControl, message::pingRequest(nowUs()));
     ++pingsAsked_;
     if (!sent || pingsAsked_ <= kOwnPingsLogged || pingsAsked_ % kOwnPingsLogEvery == 0) {
         printf("[AASession] phone silent for %u ms: PingRequest %u of ours %s\n", static_cast<unsigned>(silentMs),
@@ -680,16 +772,19 @@ void AASession::sendCarFocus(FocusRequest focus) {
            projected ? "FOCUSED/projected" : "UNFOCUSED/native", sent ? "sent" : "SEND FAILED");
 }
 
-// Everything the car posted since the last turn, in a fixed order: location, microphone, night mode, video focus,
-// keys, touches.
+// Everything the car posted since the last turn, in a fixed order: location, the car's other readings, microphone,
+// night mode, video focus, navigation focus, keys, touches.
 void AASession::sendCarInput() {
     CarBatch batch;
     inbox_.take(batch);
     if (!sendLocation()) {
         printf("[AASession] location -> phone: SEND FAILED\n");
     }
+    if (!sendCarSensors()) {
+        printf("[AASession] car readings -> phone: SEND FAILED\n");
+    }
     for (size_t i = 0; i < batch.microphone.size(); ++i) {
-        if (!sendSealed(channel::kMicrophone, message::micData(monotonicUs(), batch.microphone[i]))) {
+        if (!sendSealed(channel::kMicrophone, message::micData(nowUs(), batch.microphone[i]))) {
             printf("[AASession] mic -> phone: SEND FAILED\n");
             break;
         }
@@ -707,13 +802,22 @@ void AASession::sendCarInput() {
     } else if (batch.focus != kFocusNone) {
         sendCarFocus(batch.focus);
     }
+    if (batch.guidanceChanged) {
+        onCarGuidance();
+    }
+    if (batch.guidanceKept) {
+        onCarKeptGuidance();
+    }
     if (batch.keyframe) {
         askKeyframe();
     }
+    if (batch.audioLoss && audioOverAa_) {
+        sendSealed(channel::kControl, message::audioFocusLoss());  // a failed send ends the session (sendExactly)
+    }
     for (size_t i = 0; i < batch.keys.size(); ++i) {
         const CarKey& key = batch.keys[i];
-        const Message event = key.rotary ? message::rotaryEvent(monotonicUs(), key.keycode, key.delta)
-                                         : message::keyEvent(monotonicUs(), key.keycode, key.down);
+        const Message event = key.rotary ? message::rotaryEvent(nowUs(), key.keycode, key.delta)
+                                         : message::keyEvent(nowUs(), key.keycode, key.down);
         const bool sent = sendSealed(channel::kInput, event);
         if (!sent || keysLogged_++ < kKeysLogged) {
             if (key.rotary) {
@@ -730,7 +834,7 @@ void AASession::sendCarInput() {
     }
     for (size_t i = 0; i < batch.touches.size(); ++i) {
         const TouchEventOut& touch = batch.touches[i];
-        const bool sent = sendSealed(channel::kInput, message::touchEvent(monotonicUs(), touch));
+        const bool sent = sendSealed(channel::kInput, message::touchEvent(nowUs(), touch));
         if (touch.action != kTouchMove || movesLogged_ < kMovesLogged) {
             if (touch.action == kTouchMove) {
                 ++movesLogged_;
@@ -745,7 +849,7 @@ void AASession::sendCarInput() {
 }
 
 bool AASession::sendLocation() {
-    const std::vector<std::vector<uint8_t>> messages = inbox_.takeLocation(locationClockMs());
+    const std::vector<std::vector<uint8_t>> messages = inbox_.takeLocation(nowMs());
     for (size_t i = 0; i < messages.size(); ++i) {
         if (!sendSealed(channel::kSensors, messages[i])) {
             return false;
@@ -757,10 +861,24 @@ bool AASession::sendLocation() {
     return true;
 }
 
-// Sensors with a source: the car's location, its day or night, and a driving status that never restricts.
+bool AASession::sendCarSensors() {
+    const std::vector<std::vector<uint8_t>> messages = inbox_.takeCarSensors();
+    for (size_t i = 0; i < messages.size(); ++i) {
+        if (!sendSealed(channel::kSensors, messages[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Sensors with a source: the car's location, its other readings, its day or night, and a driving status that never
+// restricts.
 bool AASession::sendSensorEvent(uint32_t type) {
     if (type == sensor::kLocation) {
         return sendLocation();
+    }
+    if (carSensorIndex(type) < kCarSensorCount) {
+        return sendCarSensors();
     }
     if (type == sensor::kNightMode) {
         const int state = inbox_.nightState();
@@ -786,10 +904,64 @@ bool AASession::sendVideoFocus(bool projected, bool unrequested) {
     return sent;
 }
 
+bool AASession::sendNavigationFocus(bool projected) {
+    const bool sent = sendSealed(channel::kControl, message::navigationFocus(projected));
+    if (sent) {
+        navigationFocus_ = projected ? focus::kNavigationProjected : focus::kNavigationNative;
+    }
+    return sent;
+}
+
+// One guidance at a time, as iDrive keeps it with CarPlay: it tells the iPhone when its own navigation starts or stops
+// guiding. A phone given the navigation focus in this session is told NATIVE at once, unrequested; the end sends
+// nothing, the phone's next request gets PROJECTED. One line when the phone's focus changes for it, none otherwise.
+// Any change ends a stop asked for the phone's guidance: the car's stopped, or one that started since is the user's.
+void AASession::onCarGuidance() {
+    const bool guides = inbox_.carGuides();
+    carYields_ = false;
+    const uint32_t held = guides ? focus::kNavigationProjected : focus::kNavigationNative;
+    if (navigationFocus_ != held) {
+        return;
+    }
+    const bool sent = !guides || sendNavigationFocus(false);
+    printf("[AASession] the car's navigation %s: navigation focus %s\n", guides ? "guides" : "stopped guiding",
+           !guides ? "PROJECTED again at the phone's next request"
+           : sent  ? "NATIVE, told to the phone unrequested"
+                   : "NATIVE, SEND FAILED");
+}
+
+// The car kept its guidance through the stops: one guidance at a time as before, the phone told NATIVE once if it holds
+// the focus. Not asked again before the phone's next start. A yield lasts only while the car guides: any change of its
+// guidance ends it first (sendCarInput takes the change before this).
+void AASession::onCarKeptGuidance() {
+    if (!carYields_) {
+        return;
+    }
+    carYields_ = false;
+    if (navigationFocus_ != focus::kNavigationProjected) {
+        return;
+    }
+    const bool sent = sendNavigationFocus(false);
+    printf("[AASession] the car's navigation kept guiding: navigation focus %s\n",
+           sent ? "NATIVE, told to the phone unrequested" : "NATIVE, SEND FAILED");
+}
+
+// As iDrive stops its own guidance when the iPhone takes turn-by-turn (HmiMain3D CHmiCarPlayService::onModesChanged):
+// a start of the phone's guidance while the car's navigation guides asks the car, once per start. Rerouting is no
+// start; the end of the phone's guidance (its state inactive, or its focus given back) makes the next one a start.
+bool AASession::onPhoneGuidance(bool guides) {
+    if (guides == phoneGuides_) {
+        return false;
+    }
+    phoneGuides_ = guides;
+    carYields_ = guides && inbox_.carGuides() && carStop_.fn && carStop_.fn(carStop_.user);
+    return carYields_;
+}
+
 // A lost frame leaves the picture broken until the phone's next keyframe: the focus is taken away and given back at
 // once, which restarts the phone's encoder with one (keyframe_request.hpp). Only while the picture is projected.
 void AASession::askKeyframe() {
-    if (!videoReady_ || !projected_ || !keyframe_.allow(locationClockMs())) {
+    if (!videoReady_ || !projected_ || !keyframe_.allow(nowMs())) {
         return;
     }
     const bool sent = sendVideoFocus(false, true) && sendVideoFocus(true, true);

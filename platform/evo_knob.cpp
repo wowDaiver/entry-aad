@@ -92,6 +92,14 @@ int decodeTelephoneButton(const VmostMsgView& m) {
     return decodeMflButton(m, kMflTelephoneFkt);
 }
 
+int decodeSearchSwitch(const VmostMsgView& m) {
+    if (m.fblock != kVolumeFblock || m.inst != kVolumeMflInstance || m.fkt != kMflSearchFkt || m.op != 0xC || !m.data ||
+        m.len < 1 || m.data[0] > 3) {
+        return -1;
+    }
+    return m.data[0];
+}
+
 bool isAppKey(uint32_t k) {
     return k == aa::AAK_TEL || k == aa::AAK_NAVIGATION || k == aa::AAK_MEDIA;
 }
@@ -116,7 +124,7 @@ EvoKnob::EvoKnob()
       owned_(false),
       connected_(false),
       fd_(-1),
-      peer_(nullptr),
+      nPeers_(0),
       gets_(0),
       nRegistered_(0),
       nVolRegistered_(0),
@@ -135,7 +143,20 @@ EvoKnob::EvoKnob()
       mediaCb_(nullptr),
       mediaUser_(nullptr),
       phoneToIdrive_(false),
+      mapToIdrive_(false),
+      mapKey_(aa::CcsDecoder::slotName(aa::mapKeySlot(aa::defaultControllerCoding().gStyle))),
       telDown_(false),
+      trackQuery_(nullptr),
+      trackUser_(nullptr),
+      rockerStatuses_(0),
+      wheelErrors_(0),
+      wheelOthers_(0),
+      rockerUnsent_(0),
+      skipButtons_(0),
+      rockerMuteLogged_(false),
+      idriveSent_(0),
+      idriveUnsent_(0),
+      voiceLogs_(0),
       volumeSteps_(0),
       otherProtocolLogged_(false),
       messages_(0),
@@ -146,6 +167,7 @@ EvoKnob::EvoKnob()
     nHeld_ = 0;
     memset(held_, 0, sizeof(held_));
     memset(pushPrev_, 0, sizeof(pushPrev_));
+    pthread_mutex_init(&gateMu_, nullptr);
     configureHardKeys(decoder_);
 }
 
@@ -154,7 +176,8 @@ EvoKnob::EvoKnob()
 //   NAV / MAP / MEDIA / COM  Android Auto's navigation (both NAV and MAP) / media / phone app (AA keys NAVIGATION
 //                      65538, MEDIA 65537, TEL 65540; not KEYCODE_CALL, which made the phone redial on the car). iDrive
 //                      switches screens too (it gets every key): the service keeps Android Auto up and the iDrive app
-//                      brings iDrive back at once.
+//                      brings iDrive back at once. While the BMW navigation guides, iDrive's map key is iDrive's
+//                      (setMapToIdrive).
 //   MENU               iDrive (Android Auto steps aside). OPTION: the Android Auto menu of the iDrive app.
 //   BACK               Android Auto's back.
 void configureHardKeys(aa::CcsDecoder& d) {
@@ -170,6 +193,7 @@ void configureHardKeys(aa::CcsDecoder& d) {
 
 void EvoKnob::setCoding(const aa::ControllerCoding& coding) {
     decoder_.setCoding(coding);
+    mapKey_ = aa::CcsDecoder::slotName(aa::mapKeySlot(coding.gStyle));
     ELOG("Knob",
          "controller keys as iDrive reads them on this car: %s controller (variant 0xb80 %s); older protocol "
          "0x08 = %s, 0x20 = %s, 0x40 = %s",
@@ -180,6 +204,7 @@ void EvoKnob::setCoding(const aa::ControllerCoding& coding) {
 
 EvoKnob::~EvoKnob() {
     stop();
+    pthread_mutex_destroy(&gateMu_);
 }
 
 bool EvoKnob::load() {
@@ -203,9 +228,11 @@ bool EvoKnob::start(InputMode mode, Callback cb, void* user) {
     if (started_ || mode == INPUT_OFF) {
         return mode == INPUT_OFF;
     }
+    pthread_mutex_lock(&gateMu_);  // the control thread reads them for iDrive's skips (idriveSkip)
     mode_ = mode;
     cb_ = cb;
     user_ = user;
+    pthread_mutex_unlock(&gateMu_);
     if (!load()) {
         return false;
     }
@@ -243,6 +270,115 @@ void EvoKnob::summary() const {
 void* EvoKnob::threadMain(void* self) {
     static_cast<EvoKnob*>(self)->run();
     return nullptr;
+}
+
+bool EvoKnob::rockerRelease(void* self, uint32_t* atMs) {
+    return self && static_cast<const EvoKnob*>(self)->rocker_.lastRelease(atMs);
+}
+
+// iDrive's own skip decision, on the control thread: the same conditions as the rocker's, the same gate.
+void EvoKnob::idriveSkip(bool next) {
+    const uint32_t key = next ? aa::AAK_MEDIA_NEXT : aa::AAK_MEDIA_PREVIOUS;
+    const char* what = next ? "IDRIVE_NEXT" : "IDRIVE_PREVIOUS";
+    uint32_t since = 0;
+    pthread_mutex_lock(&gateMu_);
+    const char* why = mode_ != INPUT_FORWARD     ? "input not forwarded to Android Auto"
+                      : !cb_                     ? "no key callback"
+                      : !trackQuery_             ? "sound through Android Auto is off"
+                      : !trackQuery_(trackUser_) ? "the phone's music is not on the car's sound route"
+                                                 : nullptr;
+    const TrackKeyGate::Verdict verdict =
+        why ? TrackKeyGate::kMuted : gate_.offer(TrackKeyGate::kIdrive, key, monoMs(), &since);
+    const bool sent = !why && verdict == TrackKeyGate::kSend;
+    if (sent) {  // a press and its release, as the rocker's
+        aa::CcsEvent e;
+        e.kind = 1;
+        e.keycode = key;
+        e.delta = 0;
+        e.what = what;
+        e.down = 1;
+        cb_(e, user_);
+        e.down = 0;
+        cb_(e, user_);
+    }
+    pthread_mutex_unlock(&gateMu_);
+    if (sent) {
+        if (++idriveSent_ <= 50) {
+            ELOG("Knob", "-> AA %s code=%u down=1 delta=0 (iDrive's own skip decision)", what, key);
+        }
+    } else if (++idriveUnsent_ <= 16) {
+        if (why) {
+            ELOG("Knob", "iDrive's skip: %s not sent, %s", what, why);
+        } else {
+            ELOG("Knob", "iDrive's skip: %s not sent, the track rocker sent it %u ms before", what,
+                 static_cast<unsigned>(since));
+        }
+    }
+}
+
+void EvoKnob::voiceKey() {
+    pthread_mutex_lock(&gateMu_);
+    const char* why = mode_ != INPUT_FORWARD ? "input not forwarded to Android Auto"
+                      : !cb_                 ? "no key callback"
+                      : phoneToIdrive_       ? "call in progress: left to iDrive"
+                                             : nullptr;
+    if (!why) {  // a press and its release
+        aa::CcsEvent e;
+        e.kind = 1;
+        e.keycode = aa::AAK_SEARCH;
+        e.delta = 0;
+        e.what = "VOICE";
+        e.down = 1;
+        cb_(e, user_);
+        e.down = 0;
+        cb_(e, user_);
+    }
+    pthread_mutex_unlock(&gateMu_);
+    if (++voiceLogs_ <= 30) {
+        if (why) {
+            ELOG("Knob", "steering wheel voice key: the Assistant not asked, %s", why);
+        } else {
+            ELOG("Knob", "-> AA VOICE code=%u (the steering wheel's voice key): the Assistant asked", aa::AAK_SEARCH);
+        }
+    }
+}
+
+// What the steering wheel sends besides its volume and phone buttons, while the track keys are on: a car where the
+// rocker skips nothing then tells why (no status at all, an error to the read, another function for the rocker). The
+// centre console's skip buttons too, iDrive's other skip input.
+void EvoKnob::logWheel(const VmostMsgView& m) {
+    const int first = m.data && m.len ? m.data[0] : -1;
+    if (m.inst == kVolumeCsInstance) {
+        static const char* const names[4] = {"released", "left", "right", "no information"};
+        if (m.fkt == kSkipButtonFkt && (m.op == 0xC || m.op == 0xF) && ++skipButtons_ <= 12) {
+            ELOG("Knob", "centre console skip buttons 15.0c function 0xc07: %s %d (%s), op 0x%x",
+                 m.op == 0xF ? "error" : "status", first, m.op == 0xC && first >= 0 && first < 4 ? names[first] : "-",
+                 static_cast<unsigned>(m.op));
+        }
+        return;
+    }
+    if (m.inst != kVolumeMflInstance) {
+        return;
+    }
+    if (m.op == 0xF) {
+        if (++wheelErrors_ <= 8) {
+            ELOG("Knob", "steering wheel 15.02 function 0x%03x: error 0x%02x from the car",
+                 static_cast<unsigned>(m.fkt), first < 0 ? 0u : static_cast<unsigned>(first));
+        }
+    } else if (m.fkt == kMflSearchFkt) {
+        static const char* const names[4] = {"released", "down", "up", "no information"};
+        if (++rockerStatuses_ <= 16) {
+            ELOG("Knob", "track rocker: status %d (%s), op 0x%x", first,
+                 first >= 0 && first < 4 ? names[first] : "unknown", static_cast<unsigned>(m.op));
+        }
+    } else if (m.fkt != kMflTelephoneFkt && m.fkt != kVolumeMflFkt && ++wheelOthers_ <= 20) {
+        char bytes[16] = "";
+        for (unsigned i = 0; m.data && i < m.len && i < 4; ++i) {
+            snprintf(bytes + 3 * i, sizeof(bytes) - 3 * i, " %02x", m.data[i]);
+        }
+        ELOG("Knob", "steering wheel 15.02 function 0x%03x: op 0x%x, %u byte(s)%s%s", static_cast<unsigned>(m.fkt),
+             static_cast<unsigned>(m.op), static_cast<unsigned>(m.len), m.len ? ":" : "", bytes);
+    }
 }
 
 // One key press + release to Android Auto (steering wheel phone button: one MOST status per change).
@@ -317,9 +453,11 @@ void EvoKnob::observeMedia(const VmostMsgView& m) {
 
 void EvoKnob::onMessage(const VmostMsgView& m) {
     ++messages_;
-    if (peer_ && peer_->wants(m)) {
-        peer_->onMessage(m);
-        return;
+    for (int i = 0; i < nPeers_; ++i) {
+        if (peers_[i]->wants(m)) {
+            peers_[i]->onMessage(m);
+            return;
+        }
     }
     if (m.fblock == kAudioMasterFblock) {  // volume level (copy of what the AudioMaster tells HmiMain3D)
         VolumeLevel level;
@@ -369,6 +507,48 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
             }
         } else if (tel == 0) {
             telDown_ = false;
+        }
+        // The track rocker, for the phone's music the car plays: next or previous track, as iDrive skips.
+        if (trackQuery_) {
+            logWheel(m);
+        }
+        const uint32_t track = trackQuery_ ? rocker_.status(decodeSearchSwitch(m), monoMs()) : 0;
+        if (track) {
+            const char* what = track == aa::AAK_MEDIA_NEXT ? "WHEEL_NEXT" : "WHEEL_PREVIOUS";
+            const char* why = mode_ != INPUT_FORWARD     ? "input not forwarded to Android Auto"
+                              : !cb_                     ? "no key callback"
+                              : !trackQuery_(trackUser_) ? "the phone's music is not on the car's sound route"
+                                                         : nullptr;
+            // The gate shared with iDrive's own skip decision (idriveSkip): one key per press, whichever comes first.
+            TrackKeyGate::Verdict verdict = TrackKeyGate::kSend;
+            uint32_t since = 0;
+            if (!why) {
+                pthread_mutex_lock(&gateMu_);
+                verdict = gate_.offer(TrackKeyGate::kRocker, track, monoMs(), &since);
+                if (verdict == TrackKeyGate::kSend) {
+                    if (++events_ <= 400) {
+                        ELOG("Knob", "-> AA %s code=%u down=1 delta=0", what, track);
+                    }
+                    forwardKey(track, what);
+                }
+                pthread_mutex_unlock(&gateMu_);
+            }
+            if (why) {
+                if (++rockerUnsent_ <= 16) {
+                    ELOG("Knob", "track rocker: %s not sent, %s", what, why);
+                }
+            } else if (verdict == TrackKeyGate::kDuplicate) {
+                if (++rockerUnsent_ <= 16) {
+                    ELOG("Knob", "track rocker: %s not sent, iDrive's own skip sent it %u ms before", what,
+                         static_cast<unsigned>(since));
+                }
+            } else if (verdict == TrackKeyGate::kMuted && !rockerMuteLogged_) {
+                rockerMuteLogged_ = true;
+                ELOG("Knob",
+                     "track rocker: %s not sent, nor any rocker key from now on: iDrive's own skip decision reaches "
+                     "the phone (this run)",
+                     what);
+            }
         }
         // The steering wheel voice button stays with iDrive: it does not start Android Auto's Assistant.
         return;
@@ -426,9 +606,11 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
         // A release whose press reached Android Auto follows it there, before anything else is decided: COM pressed
         // just before a call started must come up on the phone, not on iDrive's call screen.
         const bool releaseToPhone = ev[i].kind == 1 && !ev[i].down && takeHeld(ev[i].keycode);
-        // During a call, COM stays with iDrive's call screen (CarPlay does the same: ICallManager check).
+        // During a call, COM stays with iDrive's call screen (CarPlay does the same: ICallManager check); while the BMW
+        // navigation guides, iDrive's map key stays with iDrive's map (as CarPlay's "maps:" is not opened then).
         const bool localKey = !releaseToPhone && ev[i].kind == 1 &&
-                              (ev[i].keycode == 0 || (ev[i].keycode == aa::AAK_TEL && phoneToIdrive_));
+                              (ev[i].keycode == 0 || (ev[i].keycode == aa::AAK_TEL && phoneToIdrive_) ||
+                               (mapToIdrive_ && !strcmp(what, mapKey_)));
         if (localKey) {  // hard key left to iDrive (configureHardKeys)
             if (ev[i].down) {
                 ELOG("Knob", "key %s left to iDrive (not sent to AA)", what);
@@ -471,7 +653,7 @@ void EvoKnob::onMessage(const VmostMsgView& m) {
             ELOG("Knob", "%s %s code=%u down=%d delta=%d", forward ? "-> AA" : "decoded (not sent)",
                  ev[i].what ? ev[i].what : "?", ev[i].keycode, ev[i].down, ev[i].delta);
         }
-        if (forward) {
+        if (forward && cb_) {
             cb_(ev[i], user_);
             ++sent_;
         }
@@ -501,6 +683,33 @@ int EvoKnob::send(VmostMsgOut& m) {
 
 int EvoKnob::shadow(uint8_t fblock, uint8_t inst, bool on) {
     return on ? vmost_.shadowRegister(fblock, inst) : vmost_.shadowDeregister(fblock, inst);
+}
+
+// The other inputs iDrive skips with (kMflOtherFkts on the wheel, kSkipButtonFkt on the centre console): one read
+// (Get) each, only to open vmostd's filter for their statuses, which logWheel shows; on the copies taken above.
+void EvoKnob::readOtherSkipInputs() {
+    static const uint8_t none[1] = {0};
+    char line[160] = "";
+    for (int i = 0; i < nVolRegistered_; ++i) {
+        const bool wheel = volRegistered_[i] == kVolumeMflInstance;
+        const size_t n = wheel ? sizeof(kMflOtherFkts) / sizeof(kMflOtherFkts[0]) : 1;
+        char part[24];
+        snprintf(part, sizeof(part), "%s15.%02x", line[0] ? "; " : "", volRegistered_[i]);
+        strncat(line, part, sizeof(line) - strlen(line) - 1);
+        for (size_t f = 0; f < n; ++f) {
+            const uint16_t fkt = wheel ? kMflOtherFkts[f] : kSkipButtonFkt;
+            VmostMsgOut m;
+            buildVmostGet(m, kVolumeFblock, volRegistered_[i], fkt, none);
+            const int rc = vmost_.send(&m);
+            if (rc == 0) {
+                ++gets_;
+            }
+            snprintf(part, sizeof(part), " 0x%03x %s", fkt, rc == 0 ? "sent" : "not sent");
+            strncat(line, part, sizeof(line) - strlen(line) - 1);
+        }
+    }
+    ELOG("Knob", "the other skip inputs, read (Get) to open vmostd's filter: %s",
+         line[0] ? line : "no copy of 15.02 or 15.0c");
 }
 
 // Only while the reader closes (VmostPeer::finish): the answers to the last calls.
@@ -597,9 +806,21 @@ void EvoKnob::run() {
                 VmostMsgOut tm;
                 buildVmostGet(tm, kVolumeFblock, kVolumeMflInstance, kMflTelephoneFkt, dummy);
                 int tr = vmost_.send(&tm);
-                ELOG("Knob", "steering wheel phone button 15.%02x function 0x%03x: read (Get) %s (%d)",
-                     kVolumeMflInstance, kMflTelephoneFkt, tr == 0 ? "sent" : "not sent", tr);
+                // The track rocker's filter, only when the phone's music may need it (sound through Android Auto).
+                char track[48] = "";
+                if (trackQuery_) {
+                    VmostMsgOut sm;
+                    buildVmostGet(sm, kVolumeFblock, kVolumeMflInstance, kMflSearchFkt, dummy);
+                    const int sr = vmost_.send(&sm);
+                    snprintf(track, sizeof(track), "; track rocker 0x%03x: %s (%d)", kMflSearchFkt,
+                             sr == 0 ? "sent" : "not sent", sr);
+                }
+                ELOG("Knob", "steering wheel phone button 15.%02x function 0x%03x: read (Get) %s (%d)%s",
+                     kVolumeMflInstance, kMflTelephoneFkt, tr == 0 ? "sent" : "not sent", tr, track);
             }
+        }
+        if (trackQuery_) {
+            readOtherSkipInputs();
         }
         // Volume level: same passive copy; the Get (record PosX 1, PosY 0, read-only) opens vmostd's filter for it.
         {
@@ -624,8 +845,8 @@ void EvoKnob::run() {
             p.events = POLLIN;
             p.revents = 0;
             int wait = 100;
-            if (peer_) {
-                const int due = peer_->dueInMs(monoMs());
+            for (int i = 0; i < nPeers_; ++i) {
+                const int due = peers_[i]->dueInMs(monoMs());
                 wait = due < wait ? due : wait;
             }
             int r = poll(&p, 1, wait);
@@ -652,15 +873,19 @@ void EvoKnob::run() {
             if (protocol_.olderDue(monoMs())) {
                 readOlderProtocol();
             }
-            if (peer_) {
-                peer_->tick(monoMs(), *this);
+            for (int i = 0; i < nPeers_; ++i) {
+                peers_[i]->tick(monoMs(), *this);
             }
         }
-        if (!linkLost && dropped()) {
-            linkLost = true;
-        }
-        if (peer_ && !linkLost) {
-            peer_->finish(*this);
+        for (int i = 0; i < nPeers_; ++i) {
+            if (!linkLost && dropped()) {  // before the loop, or in a peer's last calls
+                linkLost = true;
+            }
+            if (linkLost) {
+                peers_[i]->connectionLost();
+            } else {
+                peers_[i]->finish(*this);
+            }
         }
         fd_ = -1;
     }
