@@ -1,5 +1,8 @@
 # Vehicle Telemetry 0.2.0 — EntryNav2 146
 
+The standalone fork release is [1.0.1-telemetry](https://github.com/wowDaiver/entry-aad/releases/tag/v1.0.1-telemetry).
+The module version is 0.2.0. The fork uses [component-based package names](https://github.com/wowDaiver/entry-aad/blob/main/docs/PACKAGE-NAMING.md).
+
 Experimental standalone native instrument plugin for `002_146_002`. It does not change the Android Auto daemon.
 The module keeps its GPL-3.0-or-later license; the enclosing Android Auto project retains its own license.
 
